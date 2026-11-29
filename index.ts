@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { closeSync, openSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { chmod, mkdir, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -16,22 +16,23 @@ const OPEN_KEY = Symbol.for("pi-schedule.open");
 const opened = () => ((globalThis as Record<symbol, Map<string, Promise<Open>> | undefined>)[OPEN_KEY] ??= new Map());
 
 async function lock(path: string) {
-  let fd: number;
-  try { fd = openSync(path, "wx", 0o600); }
+  const create = () => { const fd = openSync(path, "wx", 0o600); try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); } };
+  const holder = () => { try { return readFileSync(path, "utf8"); } catch (error: any) { if (error.code === "ENOENT") return ""; throw error; } };
+  try { create(); }
   catch (error: any) {
     if (error.code !== "EEXIST") throw error;
-    const contents = await readFile(path, "utf8").catch(() => "");
+    const contents = holder();
     if (!/^[1-9]\d*$/.test(contents)) throw new Error(`Schedule lock ${path} has no process ID; remove it after confirming no Pi uses this session`);
     const pid = Number(contents);
     let alive = true;
     try { process.kill(pid, 0); } catch (check: any) { if (check.code === "ESRCH") alive = false; else if (check.code !== "EPERM") throw check; }
     if (alive) throw new Error(`Schedules for this session are open in pid ${pid}`);
-    // Its process is gone: reclaim the lock. A Pi that took it meanwhile makes the exclusive create fail.
-    await unlink(path).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
-    fd = openSync(path, "wx", 0o600);
+    // Its process is gone: remove the lock only while it still names that pid, so a Pi that reclaimed it first keeps it;
+    // the exclusive create then admits one of several reclaimers, and the re-read catches one whose removal raced ours.
+    if (holder() === contents) unlinkSync(path);
+    create();
+    if (holder() !== String(process.pid)) throw new Error(`Schedule lock ${path} was taken by another Pi`);
   }
-  writeSync(fd, String(process.pid));
-  closeSync(fd);
   return async () => { if (Number(await readFile(path, "utf8").catch(() => "")) === process.pid) await unlink(path).catch(() => {}); };
 }
 
@@ -53,6 +54,9 @@ export default function (pi: ExtensionAPI) {
   let rerun = false;
   // Set when a send fails, so its restored schedule is not retried in a loop; the next settled agent retries.
   let paused = false;
+  // A prompt sent but not yet seen starting. Pi rejects a send (no credentials, compaction) asynchronously and tells only
+  // the user, so a prompt still unseen when the agent settles or the session ends is put back.
+  let unconfirmed: { harness: Harness; due: Schedule } | undefined;
 
   function storeKey(ctx: ExtensionContext) {
     const dir = ctx.sessionManager.getSessionDir();
@@ -69,7 +73,7 @@ export default function (pi: ExtensionAPI) {
       const path = storeKey(ctx);
       release = await lock(`${path}.lock`);
       try { storage = await openNodeSqliteStorage(path, { busyTimeoutMs: 5000 }); await chmod(path, 0o600); }
-      catch (error) { await release(); throw error; }
+      catch (error) { await storage?.close(C).catch(() => {}); await release(); throw error; }
     } else storage = new MemoryStorage();
     let harness: Harness | undefined;
     try {
@@ -113,14 +117,15 @@ export default function (pi: ExtensionAPI) {
     delivering = (async () => {
       for (;;) {
         rerun = false;
-        if (paused || !open || !ctxRef?.isIdle()) return;
+        if (paused || unconfirmed || !open || !ctxRef?.isIdle()) return;
         const { harness } = await open;
         const due = await takeDue(harness);
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
+          unconfirmed = { harness, due };
           try { pi.sendUserMessage(`[scheduled ${due.id}] ${due.prompt}`, { deliverAs: "followUp" }); }
-          catch (error) { paused = true; await restoreDue(harness, due); throw error; }
+          catch (error) { unconfirmed = undefined; paused = true; await restoreDue(harness, due); throw error; }
           return;
         }
         if (!rerun) return;
@@ -128,6 +133,7 @@ export default function (pi: ExtensionAPI) {
     })().finally(() => { delivering = undefined; });
     return delivering;
   }
+  const putBack = async () => { const lost = unconfirmed; unconfirmed = undefined; if (lost) await restoreDue(lost.harness, lost.due); };
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
 
@@ -137,7 +143,14 @@ export default function (pi: ExtensionAPI) {
     ctxRef = ctx;
     void ensure(ctx).then(deliver).catch((error) => ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)));
   });
-  pi.on("agent_settled", () => { paused = false; kick(); });
+  pi.on("message_start", (event) => {
+    const { message } = event;
+    if (!unconfirmed || message.role !== "user") return;
+    const text = typeof message.content === "string" ? message.content : message.content.map((part) => part.type === "text" ? part.text : "").join("");
+    if (text.startsWith(`[scheduled ${unconfirmed.due.id}] `)) unconfirmed = undefined;
+  });
+  // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
+  pi.on("agent_settled", async () => { await putBack().catch(report); paused = false; kick(); });
   pi.on("session_shutdown", async (event: any) => {
     if (!open) return;
     const current = await open.catch(() => undefined);
@@ -145,6 +158,7 @@ export default function (pi: ExtensionAPI) {
     await stopWatch?.();
     stopWatch = undefined;
     await delivering?.catch(() => {});
+    await putBack().catch(report);
     if (!current || event.reason === "reload") return;
     opened().delete(openKey!);
     try { await current.harness.close(C); } finally { await current.release(); }
