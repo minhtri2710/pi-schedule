@@ -76,3 +76,103 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+/** The extension on a session in `dir` (memory when empty), with the store it shares across instances. */
+function harnessFor(dir: string, session = crypto.randomUUID()) {
+  const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [];
+  const env = { idle: true, send: (text: string) => { sent.push(text); } };
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} }, isIdle: () => env.idle };
+  return { env, sent, statuses, ctx, load: async () => {
+    const { default: extension } = await import("./index.ts");
+    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), sendUserMessage: (text: string) => env.send(text) } as any);
+    return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx) };
+  } };
+}
+const shared = async () => { const all = (globalThis as any)[Symbol.for("pi-schedule.open")] as Map<string, Promise<any>>; return await [...all.values()].at(-1)!; };
+const markDue = (harness: Harness) => harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
+const until = async (check: () => boolean) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); };
+
+test("a schedule that falls due while a delivery runs is delivered, not dropped", async () => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  env.idle = false;
+  await ext.run("in 30m standup");
+  const open = await shared(), commit = open.harness.commit.bind(open.harness);
+  let armed = true;
+  // The delivery's take finds nothing due; the schedule falls due and its triggers arrive before the take returns.
+  open.harness.commit = async (...args: any[]) => {
+    const result = await commit(...(args as [any, any]));
+    if (armed) { armed = false; await markDue(open.harness); ext.emit("agent_settled"); }
+    return result;
+  };
+  env.idle = true;
+  ext.emit("agent_settled");
+  await until(() => sent.length > 0);
+  assert.deepEqual(sent.map((text) => /standup/.test(text)), [true]);
+  open.harness.commit = commit;
+  await ext.emit("session_shutdown", { reason: "quit" });
+});
+
+test("a prompt whose send fails stays due and goes out on the next settled turn; shutdown waits for a delivery", async () => {
+  const { env, sent, statuses, load } = harnessFor("");
+  const ext = await load();
+  env.idle = false;
+  await ext.run("in 30m standup");
+  const open = await shared();
+  env.send = () => { throw new Error("send failed"); };
+  env.idle = true;
+  await markDue(open.harness);
+  await until(() => statuses.includes("send failed"));
+  assert.ok(statuses.includes("send failed"));
+  assert.deepEqual((await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due, item.fires]), [["standup", true, 0]]);
+  env.send = (text) => { sent.push(text); };
+  // A delivery held in its take: shutdown closes the store only once it is done.
+  const commit = open.harness.commit.bind(open.harness);
+  let pass!: () => void;
+  const gate = new Promise<void>((resolve) => { pass = resolve; });
+  open.harness.commit = async (...args: any[]) => { await gate; return commit(...(args as [any, any])); };
+  ext.emit("agent_settled");
+  let closed = false;
+  const shutdown = Promise.resolve(ext.emit("session_shutdown", { reason: "quit" })).then(() => { closed = true; });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(closed, false);
+  pass();
+  await shutdown;
+  assert.deepEqual(sent.map((text) => /standup/.test(text)), [true]);
+});
+
+test("a failed open closes its storage and releases the lock; a quit whose close fails still releases it; a dead process's lock is reclaimed", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-lock-"));
+  const { spawnSync } = await import("node:child_process");
+  const { writeFile } = await import("node:fs/promises");
+  const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
+  const real = Harness.open;
+  try {
+    const { ctx, load } = harnessFor(dir);
+    let storage: any;
+    (Harness as any).open = async (opened: any) => { storage = opened; throw new Error("open failed"); };
+    await assert.rejects((await load()).run("list"), /open failed/);
+    (Harness as any).open = real;
+    assert.equal(storage.closed, true);
+    assert.deepEqual(await locks(), []);
+    const ext = await load();
+    await ext.run("list");
+    const open = await shared();
+    const close = open.harness.close.bind(open.harness);
+    open.harness.close = async () => { throw new Error("close failed"); };
+    await assert.rejects(Promise.resolve(ext.emit("session_shutdown", { reason: "quit" })), /close failed/);
+    assert.deepEqual(await locks(), []);
+    await close(C);
+    // A lock whose process has exited.
+    const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!;
+    await writeFile(join(dir, `${sqlite}.lock`), String(spawnSync(process.execPath, ["-e", ""]).pid));
+    const again = harnessFor(dir, ctx.sessionManager.getSessionId());
+    const next = await again.load();
+    await next.run("list");
+    await next.emit("session_shutdown", { reason: "quit" });
+    assert.deepEqual(await locks(), []);
+  } finally {
+    (Harness as any).open = real;
+    await rm(dir, { recursive: true, force: true });
+  }
+});

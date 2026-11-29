@@ -7,7 +7,7 @@ import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { addSchedule, parseDuration, removeSchedule, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
+import { addSchedule, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
 
 type Open = { harness: Harness; release: () => Promise<void> };
 const STATUS = "pi-schedule";
@@ -23,8 +23,12 @@ async function lock(path: string) {
     const contents = await readFile(path, "utf8").catch(() => "");
     if (!/^[1-9]\d*$/.test(contents)) throw new Error(`Schedule lock ${path} has no process ID; remove it after confirming no Pi uses this session`);
     const pid = Number(contents);
-    try { process.kill(pid, 0); } catch (check: any) { if (check.code === "ESRCH") throw new Error(`Stale schedule lock for pid ${pid}; remove ${path} after confirming that process is gone`); }
-    throw new Error(`Schedules for this session are open in pid ${pid}`);
+    let alive = true;
+    try { process.kill(pid, 0); } catch (check: any) { if (check.code === "ESRCH") alive = false; else if (check.code !== "EPERM") throw check; }
+    if (alive) throw new Error(`Schedules for this session are open in pid ${pid}`);
+    // Its process is gone: reclaim the lock. A Pi that took it meanwhile makes the exclusive create fail.
+    await unlink(path).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
+    fd = openSync(path, "wx", 0o600);
   }
   writeSync(fd, String(process.pid));
   closeSync(fd);
@@ -44,7 +48,11 @@ export default function (pi: ExtensionAPI) {
   let openKey: string | undefined;
   let stopWatch: (() => Promise<unknown>) | undefined;
   let ctxRef: ExtensionContext | undefined;
-  let delivering = false;
+  // The delivery in flight, and whether a trigger arrived during it: a delivery that sent nothing looks again.
+  let delivering: Promise<void> | undefined;
+  let rerun = false;
+  // Set when a send fails, so its restored schedule is not retried in a loop; the next settled agent retries.
+  let paused = false;
 
   function storeKey(ctx: ExtensionContext) {
     const dir = ctx.sessionManager.getSessionDir();
@@ -63,12 +71,19 @@ export default function (pi: ExtensionAPI) {
       try { storage = await openNodeSqliteStorage(path, { busyTimeoutMs: 5000 }); await chmod(path, 0o600); }
       catch (error) { await release(); throw error; }
     } else storage = new MemoryStorage();
-    const registry = createRegistry();
-    registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
-    const harness = await Harness.open(storage, { models: createModels(), registry }, C);
-    harness.resume();
-    await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
-    return { harness, release };
+    let harness: Harness | undefined;
+    try {
+      const registry = createRegistry();
+      registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+      harness = await Harness.open(storage, { models: createModels(), registry }, C);
+      harness.resume();
+      await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
+      return { harness, release };
+    } catch (error) {
+      await (harness ? harness.close(C) : storage.close(C)).catch(() => {});
+      await release();
+      throw error;
+    }
   }
 
   async function openFor(ctx: ExtensionContext): Promise<Open> {
@@ -82,7 +97,7 @@ export default function (pi: ExtensionAPI) {
     const current: Open = await shared;
     openKey = key;
     const watch = (await current.harness.watchDoc(Schedules, C))!;
-    watch.start(async (call) => { if (call.kind === "value") { status(call.value.schedules); void deliver(); } });
+    watch.start(async (call) => { if (call.kind === "value") { status(call.value.schedules); kick(); } });
     status(watch.value.schedules);
     stopWatch = () => watch.stop();
     return current;
@@ -93,14 +108,28 @@ export default function (pi: ExtensionAPI) {
     ctxRef?.ui.setStatus(STATUS, schedules.length ? `schedule ${schedules.length} · next ${next ? when(next) : "-"}` : undefined);
   }
 
-  async function deliver() {
-    if (delivering || !open || !ctxRef?.isIdle()) return;
-    delivering = true;
-    try {
-      const due = await takeDue((await open).harness);
-      if (due) pi.sendUserMessage(`[scheduled ${due.id}] ${due.prompt}`);
-    } finally { delivering = false; }
+  function deliver(): Promise<void> {
+    if (delivering) { rerun = true; return delivering; }
+    delivering = (async () => {
+      for (;;) {
+        rerun = false;
+        if (paused || !open || !ctxRef?.isIdle()) return;
+        const { harness } = await open;
+        const due = await takeDue(harness);
+        // One prompt per idle turn: the turn it starts settles and delivers the next.
+        if (due) {
+          // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
+          try { pi.sendUserMessage(`[scheduled ${due.id}] ${due.prompt}`, { deliverAs: "followUp" }); }
+          catch (error) { paused = true; await restoreDue(harness, due); throw error; }
+          return;
+        }
+        if (!rerun) return;
+      }
+    })().finally(() => { delivering = undefined; });
+    return delivering;
   }
+  const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
+  const kick = () => { deliver().catch(report); };
 
   const ensure = (ctx: ExtensionContext) => (open ??= openFor(ctx).catch((error) => { open = undefined; throw error; }));
 
@@ -108,17 +137,17 @@ export default function (pi: ExtensionAPI) {
     ctxRef = ctx;
     void ensure(ctx).then(deliver).catch((error) => ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)));
   });
-  pi.on("agent_settled", () => { void deliver(); });
+  pi.on("agent_settled", () => { paused = false; kick(); });
   pi.on("session_shutdown", async (event: any) => {
     if (!open) return;
     const current = await open.catch(() => undefined);
     open = undefined;
     await stopWatch?.();
     stopWatch = undefined;
+    await delivering?.catch(() => {});
     if (!current || event.reason === "reload") return;
     opened().delete(openKey!);
-    await current.harness.close(C);
-    await current.release();
+    try { await current.harness.close(C); } finally { await current.release(); }
   });
 
   pi.registerCommand("schedule", {

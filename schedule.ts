@@ -84,3 +84,12 @@ export async function takeDue(harness: Harness): Promise<Schedule | undefined> {
     return taken;
   }, C);
 }
+
+/** Puts back a schedule `takeDue` took whose prompt was not sent, due again, as if it had not been taken. */
+export async function restoreDue(harness: Harness, taken: Schedule) {
+  await harness.commit(async (tx) => {
+    const state = await tx.doc(Schedules), schedule = state.schedules.find((item) => item.id === taken.id);
+    if (schedule) { schedule.due = true; schedule.fires = Math.max(0, schedule.fires - 1); }
+    else state.schedules.push({ ...taken, due: true, fires: taken.fires - 1 });
+  }, C);
+}
