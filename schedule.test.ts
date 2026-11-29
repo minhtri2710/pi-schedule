@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdirSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,6 +140,81 @@ test("a prompt whose send fails stays due and goes out on the next settled turn;
   pass();
   await shutdown;
   assert.deepEqual(sent.map((text) => /standup/.test(text)), [true]);
+});
+
+test("a prompt Pi rejects after the send returns is put back; one that starts is not", async () => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  env.idle = false;
+  await ext.run("in 30m standup");
+  const open = await shared();
+  const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due, item.fires]);
+  // Pi rejects a send for missing credentials asynchronously: sendUserMessage returns and no message starts.
+  env.send = (text) => { sent.push(text); };
+  env.idle = true;
+  await markDue(open.harness);
+  await until(() => sent.length > 0);
+  assert.deepEqual(await left(), []);
+  env.idle = false;
+  await ext.emit("agent_settled");
+  assert.deepEqual(await left(), [["standup", true, 0]]);
+  // Sent again, and this time it starts a turn.
+  env.send = (text) => { sent.push(text); void ext.emit("message_start", { message: { role: "user", content: [{ type: "text", text }] } }); };
+  env.idle = true;
+  await ext.emit("agent_settled");
+  await until(() => sent.length > 1);
+  await ext.emit("agent_settled");
+  assert.deepEqual(await left(), []);
+  assert.equal(sent.length, 2);
+  await ext.emit("session_shutdown", { reason: "quit" });
+});
+
+test("two Pis reclaiming the same dead lock admit one owner", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-race-"));
+  const { spawnSync } = await import("node:child_process");
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const fs = createRequire(import.meta.url)("node:fs"), fsp = createRequire(import.meta.url)("node:fs/promises");
+  const { readFileSync, writeFileSync } = fs, readFile = fsp.readFile;
+  const { ctx, load } = harnessFor(dir);
+  try {
+    const first = await load();
+    await first.run("list");
+    await first.emit("session_shutdown", { reason: "quit" });
+    const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!, lockPath = join(dir, `${sqlite}.lock`);
+    writeFileSync(lockPath, String(spawnSync(process.execPath, ["-e", ""]).pid));
+    // Right after this Pi reads the dead pid, another Pi (alive: our parent) reclaims the lock first.
+    let raced = false;
+    const race = (text: string, path: unknown) => { if (!raced && path === lockPath) { raced = true; writeFileSync(lockPath, String(process.ppid)); } return text; };
+    fs.readFileSync = (path: any, ...rest: any[]) => race(readFileSync(path, ...rest), path);
+    fsp.readFile = async (path: any, ...rest: any[]) => race(await readFile(path, ...rest), path);
+    syncBuiltinESMExports();
+    const again = harnessFor(dir, ctx.sessionManager.getSessionId());
+    await assert.rejects((await again.load()).run("list"));
+    assert.equal(readFileSync(lockPath, "utf8"), String(process.ppid));
+  } finally {
+    fs.readFileSync = readFileSync; fsp.readFile = readFile; syncBuiltinESMExports();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a store whose permissions cannot be set is closed before its lock is released", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-chmod-"));
+  const { createRequire, syncBuiltinESMExports } = await import("node:module");
+  const { SqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite");
+  const fsp = createRequire(import.meta.url)("node:fs/promises"), chmod = fsp.chmod, close = SqliteStorage.prototype.close;
+  const events: string[] = [];
+  try {
+    fsp.chmod = async () => { throw new Error("chmod failed"); };
+    syncBuiltinESMExports();
+    SqliteStorage.prototype.close = function (this: any, context) { events.push(`close:${(readdirSync(dir)).some((name) => name.endsWith(".lock"))}`); return close.call(this, context); };
+    await assert.rejects((await harnessFor(dir).load()).run("list"), /chmod failed/);
+    assert.deepEqual(events, ["close:true"]);
+    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
+  } finally {
+    fsp.chmod = chmod; syncBuiltinESMExports();
+    SqliteStorage.prototype.close = close;
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a failed open closes its storage and releases the lock; a quit whose close fails still releases it; a dead process's lock is reclaimed", async () => {
