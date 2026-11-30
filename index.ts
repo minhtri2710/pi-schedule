@@ -116,7 +116,7 @@ export default function (pi: ExtensionAPI) {
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => { await putBack().catch(report); paused = false; kick(); });
-  pi.on("session_shutdown", async (event: any) => {
+  pi.on("session_shutdown", async (event) => {
     if (!open) return;
     const current = await open.catch(() => undefined);
     open = undefined;
