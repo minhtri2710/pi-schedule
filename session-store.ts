@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import { chmod, mkdir, open } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -32,7 +33,7 @@ export async function openSessionStore(ctx: ExtensionContext, namespace: string)
   const releaseLock = await acquireSessionLock(`${path}.lock`);
   let storage: Storage | undefined;
   try {
-    const file = await open(path, "a", 0o600);
+    const file = await open(path, fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0), 0o600);
     await file.close();
     await chmod(path, 0o600);
     storage = await openNodeSqliteStorage(path, { busyTimeoutMs: 5000 });

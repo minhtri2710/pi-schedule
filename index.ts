@@ -102,7 +102,22 @@ export default function (pi: ExtensionAPI) {
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
 
-  const ensure = (ctx: ExtensionContext) => (open ??= openFor(ctx).catch((error) => { open = undefined; throw error; }));
+  const ensure = (ctx: ExtensionContext) => {
+    const key = storeKey(ctx);
+    if (open && openKey !== key) {
+      const stop = stopWatch;
+      stopWatch = undefined;
+      open = undefined;
+      openKey = undefined;
+      void stop?.().catch(() => {});
+    }
+    if (!open) {
+      openKey = key;
+      const opening = openFor(ctx).catch((error) => { if (open === opening) { open = undefined; openKey = undefined; } throw error; });
+      open = opening;
+    }
+    return open;
+  };
 
   pi.on("session_start", (_event, ctx) => {
     ctxRef = ctx;
@@ -115,7 +130,17 @@ export default function (pi: ExtensionAPI) {
     if (text.startsWith(`[scheduled ${unconfirmed.due.id}] `)) unconfirmed = undefined;
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
-  pi.on("agent_settled", async () => { await putBack().catch(report); paused = false; kick(); });
+  pi.on("agent_settled", async () => {
+    await putBack().catch(report);
+    const wasPaused = paused;
+    paused = false;
+    kick();
+    if (wasPaused && open) {
+      const current = await open.catch(() => undefined);
+      const saved = current ? await current.harness.snapshot(Schedules, C).catch(() => undefined) : undefined;
+      if (saved) status(saved.schedules);
+    }
+  });
   pi.on("session_shutdown", async (event) => {
     if (!open) return;
     const current = await open.catch(() => undefined);
@@ -148,8 +173,9 @@ export default function (pi: ExtensionAPI) {
       }
       const ms = parseDuration(amount);
       if ((verb !== "in" && verb !== "every") || !ms || !prompt) return ctx.ui.notify("Usage: /schedule in|every <1m..366d, e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>", "warning");
-      const id = await addSchedule(harness, prompt, Date.now() + ms, verb === "every" ? ms : undefined);
-      ctx.ui.notify(`Scheduled ${id} ${verb} ${amount}; first at ${when(Date.now() + ms)}.`, "info");
+      const firstAt = Date.now() + ms;
+      const id = await addSchedule(harness, prompt, firstAt, verb === "every" ? ms : undefined);
+      ctx.ui.notify(`Scheduled ${id} ${verb} ${amount}; first at ${when(firstAt)}.`, "info");
     },
   });
 }
