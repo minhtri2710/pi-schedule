@@ -254,3 +254,50 @@ test("a failed open closes its storage and releases the lock; a quit whose close
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("switching sessions closes the prior store and lock, clears paused state, and delivers the new session's schedules", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-switch-"));
+  const { default: extension } = await import("./index.ts");
+  const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>();
+  const sent: string[] = [], statuses: (string | undefined)[] = [];
+  let idle = true, failSend = false;
+  extension({
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    registerCommand: (name: string, command: any) => commands.set(name, command),
+    sendUserMessage: (text: string) => { if (failSend) throw new Error("send failed"); sent.push(text); },
+  } as any);
+  const ctxFor = (id: string) => ({
+    sessionManager: { getSessionDir: () => dir, getSessionId: () => id },
+    ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} },
+    isIdle: () => idle,
+  });
+  const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
+  try {
+    const ctxA = ctxFor("session-a"), ctxB = ctxFor("session-b");
+    idle = false;
+    await commands.get("schedule").handler("in 30m task-a", ctxA);
+    const openA = await shared();
+    // Pause session A via a failed send.
+    failSend = true;
+    idle = true;
+    await markDue(openA.harness);
+    await until(() => statuses.includes("send failed"));
+    // Switch to session B without session_shutdown.
+    failSend = false;
+    idle = false;
+    await handlers.get("session_start")!({}, ctxB);
+    await commands.get("schedule").handler("in 30m task-b", ctxB);
+    // Session A's lock must be released once its close settles; only session B's lock remains.
+    for (let i = 0; i < 100 && (await locks()).length !== 1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal((await locks()).length, 1);
+    const openB = await shared();
+    idle = true;
+    await markDue(openB.harness);
+    await until(() => sent.some((text) => text.includes("task-b")));
+    assert.ok(sent.some((text) => text.includes("task-b")));
+    await handlers.get("session_shutdown")!({ reason: "quit" }, ctxB);
+    assert.deepEqual(await locks(), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

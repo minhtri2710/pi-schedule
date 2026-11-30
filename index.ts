@@ -9,7 +9,9 @@ type Open = { harness: Harness; release: () => Promise<void> };
 const STATUS = "pi-schedule";
 // A reload replaces this module but keeps the process, its lock, and the open harness; the next instance reuses them.
 const OPEN_KEY = Symbol.for("pi-schedule.open");
+const CLOSING_KEY = Symbol.for("pi-schedule.closing");
 const opened = () => ((globalThis as Record<symbol, Map<string, Promise<Open>> | undefined>)[OPEN_KEY] ??= new Map());
+const closing = () => ((globalThis as Record<symbol, Map<string, Promise<void>> | undefined>)[CLOSING_KEY] ??= new Map());
 
 const when = (at: number) => new Date(at).toLocaleString();
 const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${item.every / 60_000}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt}`;
@@ -22,7 +24,9 @@ const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${item
 export default function (pi: ExtensionAPI) {
   let open: Promise<Open> | undefined;
   let openKey: string | undefined;
+  let generation = 0;
   let stopWatch: (() => Promise<unknown>) | undefined;
+  const pendingCloses = new Set<Promise<void>>();
   let ctxRef: ExtensionContext | undefined;
   // The delivery in flight, and whether a trigger arrived during it: a delivery that sent nothing looks again.
   let delivering: Promise<void> | undefined;
@@ -54,8 +58,11 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function openFor(ctx: ExtensionContext): Promise<Open> {
+  async function openFor(ctx: ExtensionContext, gen: number): Promise<Open> {
     const key = storeKey(ctx), store = opened();
+    const pendingClose = closing().get(key);
+    if (pendingClose) await pendingClose.catch(() => {});
+    if (gen !== generation) throw new Error("Schedule session changed while opening");
     let shared: Promise<Open> | undefined = store.get(key);
     if (!shared) {
       shared = openStore(ctx);
@@ -63,12 +70,14 @@ export default function (pi: ExtensionAPI) {
       shared.catch(() => { if (store.get(key) === shared) store.delete(key); });
     }
     const current: Open = await shared;
-    openKey = key;
+    if (gen !== generation) return current;
     const watch = (await current.harness.watchDoc(Schedules, C))!;
-    watch.start(async (call) => { if (call.kind === "value") { status(call.value.schedules); kick(); } });
+    if (gen !== generation) { await watch.stop().catch(() => {}); return current; }
+    watch.start(async (call) => { if (gen === generation && call.kind === "value") { status(call.value.schedules); kick(); } });
     status(watch.value.schedules);
-    await stopWatch?.();
+    const prevStop = stopWatch;
     stopWatch = () => watch.stop();
+    await prevStop?.();
     return current;
   }
 
@@ -82,8 +91,10 @@ export default function (pi: ExtensionAPI) {
     delivering = (async () => {
       for (;;) {
         rerun = false;
+        const gen = generation;
         if (paused || unconfirmed || !open || !ctxRef?.isIdle()) return;
         const { harness } = await open;
+        if (gen !== generation) return;
         const due = await takeDue(harness);
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
@@ -102,18 +113,39 @@ export default function (pi: ExtensionAPI) {
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
 
+  function closeSession(prevOpen: Promise<Open>, prevKey: string, prevStop: (() => Promise<unknown>) | undefined, prevDelivering: Promise<void> | undefined): Promise<void> {
+    const run = (async () => {
+      const current = await prevOpen.catch(() => undefined);
+      await prevStop?.().catch(() => {});
+      await prevDelivering?.catch(() => {});
+      if (current && unconfirmed?.harness === current.harness) await putBack().catch(report);
+      if (!current) return;
+      const store = opened();
+      if (await store.get(prevKey)?.catch(() => undefined) === current) store.delete(prevKey);
+      try { await current.harness.close(C); } finally { await current.release(); }
+    })();
+    const tracked = run.finally(() => { if (closing().get(prevKey) === tracked) closing().delete(prevKey); });
+    closing().set(prevKey, tracked);
+    return tracked;
+  }
+
   const ensure = (ctx: ExtensionContext) => {
     const key = storeKey(ctx);
     if (open && openKey !== key) {
-      const stop = stopWatch;
+      generation++;
+      const prevOpen = open, prevKey = openKey!, prevStop = stopWatch, prevDelivering = delivering;
       stopWatch = undefined;
       open = undefined;
       openKey = undefined;
-      void stop?.().catch(() => {});
+      paused = false;
+      ctx.ui.setStatus(STATUS, undefined);
+      const done = closeSession(prevOpen, prevKey, prevStop, prevDelivering).catch(() => {}).finally(() => { pendingCloses.delete(done); });
+      pendingCloses.add(done);
     }
     if (!open) {
+      const gen = generation;
       openKey = key;
-      const opening = openFor(ctx).catch((error) => { if (open === opening) { open = undefined; openKey = undefined; } throw error; });
+      const opening = openFor(ctx, gen).catch((error) => { if (open === opening) { open = undefined; openKey = undefined; } throw error; });
       open = opening;
     }
     return open;
@@ -121,7 +153,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     ctxRef = ctx;
-    void ensure(ctx).then(deliver).catch((error) => ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)));
+    const opening = ensure(ctx);
+    const gen = generation;
+    void opening.then(() => gen === generation ? deliver() : undefined).catch((error) => { if (gen === generation) ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)); });
   });
   pi.on("message_start", (event) => {
     const { message } = event;
@@ -134,26 +168,42 @@ export default function (pi: ExtensionAPI) {
     await putBack().catch(report);
     const wasPaused = paused;
     paused = false;
+    const gen = generation;
     kick();
     if (wasPaused && open) {
+      await delivering?.catch(() => {});
+      if (gen !== generation || paused || !open) return;
       const current = await open.catch(() => undefined);
       const saved = current ? await current.harness.snapshot(Schedules, C).catch(() => undefined) : undefined;
-      if (saved) status(saved.schedules);
+      if (saved && gen === generation && !paused) status(saved.schedules);
     }
   });
   pi.on("session_shutdown", async (event) => {
-    if (!open) return;
-    const current = await open.catch(() => undefined);
-    open = undefined;
-    // Taken before the wait, so a watcher an open starts meanwhile is not dropped unstopped.
-    const stop = stopWatch;
-    stopWatch = undefined;
-    await stop?.();
-    await delivering?.catch(() => {});
-    await putBack().catch(report);
-    if (!current || event.reason === "reload") return;
-    opened().delete(openKey!);
-    try { await current.harness.close(C); } finally { await current.release(); }
+    const prevOpen = open, prevKey = openKey;
+    try {
+      if (prevOpen) {
+        const current = await prevOpen.catch(() => undefined);
+        open = undefined;
+        openKey = undefined;
+        // Taken before the wait, so a watcher an open starts meanwhile is not dropped unstopped.
+        const stop = stopWatch;
+        stopWatch = undefined;
+        await stop?.().catch(() => {});
+        await delivering?.catch(() => {});
+        generation++;
+        paused = false;
+        if (current && unconfirmed?.harness === current.harness) await putBack().catch(report);
+        if (current && event.reason !== "reload") {
+          const store = opened();
+          if (await store.get(prevKey!)?.catch(() => undefined) === current) store.delete(prevKey!);
+          try { await current.harness.close(C); } finally { await current.release(); }
+        }
+      } else {
+        generation++;
+      }
+    } finally {
+      if (pendingCloses.size) await Promise.allSettled([...pendingCloses]);
+    }
   });
 
   pi.registerCommand("schedule", {
