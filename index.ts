@@ -67,6 +67,7 @@ export default function (pi: ExtensionAPI) {
     const watch = (await current.harness.watchDoc(Schedules, C))!;
     watch.start(async (call) => { if (call.kind === "value") { status(call.value.schedules); kick(); } });
     status(watch.value.schedules);
+    await stopWatch?.();
     stopWatch = () => watch.stop();
     return current;
   }
@@ -119,8 +120,10 @@ export default function (pi: ExtensionAPI) {
     if (!open) return;
     const current = await open.catch(() => undefined);
     open = undefined;
-    await stopWatch?.();
+    // Taken before the wait, so a watcher an open starts meanwhile is not dropped unstopped.
+    const stop = stopWatch;
     stopWatch = undefined;
+    await stop?.();
     await delivering?.catch(() => {});
     await putBack().catch(report);
     if (!current || event.reason === "reload") return;
