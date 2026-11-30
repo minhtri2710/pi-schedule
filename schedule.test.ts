@@ -197,22 +197,17 @@ test("two Pis reclaiming the same dead lock admit one owner", async () => {
   }
 });
 
-test("a store whose permissions cannot be set is closed before its lock is released", async () => {
+test("a store whose permissions cannot be set fails the open and releases its lock", async () => {
   const dir = await mkdtemp(join(tmpdir(), "schedule-chmod-"));
   const { createRequire, syncBuiltinESMExports } = await import("node:module");
-  const { SqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite");
-  const fsp = createRequire(import.meta.url)("node:fs/promises"), chmod = fsp.chmod, close = SqliteStorage.prototype.close;
-  const events: string[] = [];
+  const fsp = createRequire(import.meta.url)("node:fs/promises"), chmod = fsp.chmod;
   try {
     fsp.chmod = async () => { throw new Error("chmod failed"); };
     syncBuiltinESMExports();
-    SqliteStorage.prototype.close = function (this: any, context) { events.push(`close:${(readdirSync(dir)).some((name) => name.endsWith(".lock"))}`); return close.call(this, context); };
     await assert.rejects((await harnessFor(dir).load()).run("list"), /chmod failed/);
-    assert.deepEqual(events, ["close:true"]);
     assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
   } finally {
     fsp.chmod = chmod; syncBuiltinESMExports();
-    SqliteStorage.prototype.close = close;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -223,13 +218,19 @@ test("a failed open closes its storage and releases the lock; a quit whose close
   const { writeFile } = await import("node:fs/promises");
   const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
   const real = Harness.open;
+  const { SqliteStorage } = await import("@earendil-works/pi-durable/storage/sqlite");
+  const closeStorage = SqliteStorage.prototype.close;
+  const events: string[] = [];
   try {
     const { ctx, load } = harnessFor(dir);
     let storage: any;
+    // A failed open closes its storage before it releases the lock.
+    SqliteStorage.prototype.close = function (this: any, context) { events.push(`close:${readdirSync(dir).some((name) => name.endsWith(".lock"))}`); return closeStorage.call(this, context); };
     (Harness as any).open = async (opened: any) => { storage = opened; throw new Error("open failed"); };
     await assert.rejects((await load()).run("list"), /open failed/);
     (Harness as any).open = real;
     assert.equal(storage.closed, true);
+    assert.deepEqual(events, ["close:true"]);
     assert.deepEqual(await locks(), []);
     const ext = await load();
     await ext.run("list");
@@ -249,6 +250,7 @@ test("a failed open closes its storage and releases the lock; a quit whose close
     assert.deepEqual(await locks(), []);
   } finally {
     (Harness as any).open = real;
+    SqliteStorage.prototype.close = closeStorage;
     await rm(dir, { recursive: true, force: true });
   }
 });

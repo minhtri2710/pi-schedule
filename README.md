@@ -11,4 +11,4 @@ pi install ~/Work/pi-extension/pi-schedule
 - `/schedule every 2h <prompt>`: send it every two hours.
 - `/schedule list`, `/schedule cancel <id>`.
 
-Durations run from 1m to 366d with units `m`, `h`, `d`. A due prompt is sent as a user message once Pi is idle, so it never interrupts a run. Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time.
+Durations run from 1m to 366d with units `m`, `h`, `d`. A due prompt is sent as a user message once Pi is idle, so it never interrupts a run. Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time; a lock left by a process that has exited is reclaimed on the next open.
