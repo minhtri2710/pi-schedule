@@ -136,7 +136,7 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const { harness } = await ensure(ctx);
-      const [verb = "list", amount = "", ...rest] = args.trim().split(/\s+/);
+      const [verb = "list", amount = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
       const prompt = rest.join(" ").trim();
       if (verb === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
