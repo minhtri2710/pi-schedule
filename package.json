@@ -8,8 +8,8 @@
   ],
   "license": "MIT",
   "dependencies": {
-    "@earendil-works/chord": "1.6.1",
-    "@earendil-works/pi-durable": "1.6.1"
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
@@ -25,9 +25,8 @@
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.6.1",
-    "@types/node": "^22.19.0",
-    "typebox": "1.4.7",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/node": "^22.20.7",
     "typescript": "^7.0.2"
   }
 }
