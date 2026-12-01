@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { addSchedule, parseDuration, removeSchedule, Schedules, takeDue, Timer } from "./schedule.ts";
+import { addSchedule, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer } from "./schedule.ts";
 
 test("durations accept one minute to a year and reject the rest", () => {
   assert.equal(parseDuration("30m"), 1_800_000);
@@ -50,6 +50,25 @@ test("timers survive a restart, a missed slot fires once, and a cancelled timer 
     await harness.close(C);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("putting back a taken schedule restores a one-shot but not a cancelled repeating one", async () => {
+  const registry = createRegistry();
+  registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+  const { MemoryStorage } = await import("@earendil-works/pi-durable");
+  const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, C);
+  try {
+    const once = await addSchedule(harness, "once", Date.now() + 3_600_000);
+    const hourly = await addSchedule(harness, "hourly", Date.now() + 3_600_000, 3_600_000);
+    await harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
+    const first = (await takeDue(harness))!, second = (await takeDue(harness))!;
+    await removeSchedule(harness, hourly);
+    await restoreDue(harness, first);
+    await restoreDue(harness, second);
+    assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules.map((item) => [item.id, item.due]), [[once, true]]);
+  } finally {
+    await harness.close(C);
   }
 });
 

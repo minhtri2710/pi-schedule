@@ -90,6 +90,7 @@ export async function restoreDue(harness: Harness, taken: Schedule) {
   await harness.commit(async (tx) => {
     const state = await tx.doc(Schedules), schedule = state.schedules.find((item) => item.id === taken.id);
     if (schedule) { schedule.due = true; schedule.fires = Math.max(0, schedule.fires - 1); }
-    else state.schedules.push({ ...taken, due: true, fires: taken.fires - 1 });
+    // Only a one-shot leaves the list when taken; a repeating one missing here was cancelled.
+    else if (!taken.every) state.schedules.push({ ...taken, due: true, fires: taken.fires - 1 });
   }, C);
 }
