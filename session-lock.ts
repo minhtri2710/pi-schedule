@@ -19,7 +19,7 @@ export async function acquireLock(lockPath: string): Promise<void> {
       if (!Number.isSafeInteger(pid) || pid < 1) throw new Error("Durable runtime lock has an invalid process ID");
       let alive = true;
       try { process.kill(pid, 0); } catch (check: any) { if (check.code === "ESRCH") alive = false; else if (check.code !== "EPERM") throw check; }
-      if (alive) throw new Error(`Durable runtime already open for this Pi session (pid ${pid})`);
+      if (alive) throw new Error(`Durable runtime already open for this Pi session (pid ${pid}); if that process is not Pi, remove ${lockPath}`);
       // Its process is gone. Removing the lock by path could remove one another reclaimer wrote since it was read, so one
       // reclaimer claims it first: a hard link named after the dead pid, which exists once. The claim holds the lock file
       // it linked, so reading it confirms that file is the dead one; the lock goes before the claim, so a late reclaimer's
