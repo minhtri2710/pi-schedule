@@ -79,7 +79,7 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
   const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "session-1" }, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) }, isIdle: () => false };
   const load = () => {
     const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>();
-    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), sendUserMessage: () => {} } as any);
+    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: () => {}, sendUserMessage: () => {} } as any);
     return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx) };
   };
   try {
@@ -99,18 +99,52 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
 
 /** The extension on a session in `dir` (memory when empty), with the store it shares across instances. */
 function harnessFor(dir: string, session = crypto.randomUUID()) {
-  const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [];
+  const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), tools = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [];
   const env = { idle: true, send: (text: string) => { sent.push(text); } };
   const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} }, isIdle: () => env.idle };
   return { env, sent, statuses, ctx, load: async () => {
     const { default: extension } = await import("./index.ts");
-    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), sendUserMessage: (text: string) => env.send(text) } as any);
-    return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx) };
+    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: (tool: any) => tools.set(tool.name, tool), sendUserMessage: (text: string) => env.send(text) } as any);
+    return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx), tool: (params: object) => tools.get("schedule").execute("id", params, undefined, undefined, ctx) };
   } };
 }
 const shared = async () => { const all = (globalThis as any)[Symbol.for("pi-schedule.open")] as Map<string, Promise<any>>; return await [...all.values()].at(-1)!; };
 const markDue = (harness: Harness) => harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
 const until = async (check: () => boolean) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); };
+
+test("the schedule tool creates, lists and cancels schedules, refuses bad input, and a created one is delivered like a command's", async () => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  try {
+    const created = await ext.tool({ action: "create", in: "30m", prompt: "check CI" });
+    const id = created.details.id as string;
+    assert.match(created.content[0].text, new RegExp(`Scheduled ${id} in 30m`));
+    await ext.tool({ action: "create", every: "2h", prompt: "poll" });
+    const listed = (await ext.tool({ action: "list" })).content[0].text;
+    assert.match(listed, /once/);
+    assert.match(listed, /every 120m/);
+    // Exactly one of in and every, a duration inside one minute to a year, and a prompt: the command's limits.
+    await assert.rejects(ext.tool({ action: "create", prompt: "x" }), /exactly one of in or every/);
+    await assert.rejects(ext.tool({ action: "create", in: "1m", every: "1m", prompt: "x" }), /exactly one of in or every/);
+    await assert.rejects(ext.tool({ action: "create", in: "30s", prompt: "x" }), /not a duration/);
+    await assert.rejects(ext.tool({ action: "create", in: "30m", prompt: "  " }), /requires prompt/);
+    await assert.rejects(ext.tool({ action: "cancel" }), /requires id/);
+    await assert.rejects(ext.tool({ action: "cancel", id: "nope" }), /No schedule nope/);
+    // It is delivered through the same path as /schedule.
+    await markDue(await (await shared()).harness);
+    ext.emit("agent_settled");
+    await until(() => sent.length > 0);
+    assert.match(sent[0], new RegExp(`^\\[scheduled \\w+\\] (check CI|poll)$`));
+    // Whichever was delivered, the other is still scheduled; a repeating one stays listed until cancelled.
+    const left = (await ext.tool({ action: "list" })).content[0].text;
+    const remaining = /^(\w+) ·/.exec(left)?.[1];
+    assert.ok(remaining);
+    assert.match((await ext.tool({ action: "cancel", id: remaining })).content[0].text, /^Cancelled/);
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+  void env;
+});
 
 test("a schedule that falls due while a delivery runs is delivered, not dropped", async () => {
   const { env, sent, load } = harnessFor("");
@@ -283,6 +317,7 @@ test("switching sessions closes the prior store and lock, clears paused state, a
   extension({
     on: (name: string, handler: any) => handlers.set(name, handler),
     registerCommand: (name: string, command: any) => commands.set(name, command),
+    registerTool: () => {},
     sendUserMessage: (text: string) => { if (failSend) throw new Error("send failed"); sent.push(text); },
   } as any);
   const ctxFor = (id: string) => ({

@@ -10,5 +10,6 @@ pi install ~/Work/pi-extension/pi-schedule
 - `/schedule in 30m <prompt>`: send `<prompt>` once, in 30 minutes.
 - `/schedule every 2h <prompt>`: send it every two hours.
 - `/schedule list`, `/schedule cancel <id>`.
+- The `schedule` tool gives the model the same three actions: `create` with `in` or `every` (one of them) and a `prompt`, `list`, and `cancel` with an `id`. It has the same limits as the command (1m to 366d). A repeating schedule costs the model a turn each time it fires, so the tool's description asks it to use `every` sparingly; schedules show in the status bar and `/schedule cancel` stops any of them.
 
 Durations run from 1m (60s) to 366d with units `s`, `m`, `h`, `d` (decimals such as `1.5h` are accepted). A due prompt is sent as a user message once Pi is idle, so it never interrupts a run. Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time; a lock left by a process that has exited is reclaimed on the next open.

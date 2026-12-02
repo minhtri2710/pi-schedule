@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
 import { addSchedule, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
 import { databasePath, openSessionStore } from "./session-store.ts";
@@ -14,6 +15,13 @@ const opened = () => ((globalThis as Record<symbol, Map<string, Promise<Open>> |
 const closing = () => ((globalThis as Record<symbol, Map<string, Promise<void>> | undefined>)[CLOSING_KEY] ??= new Map());
 
 const when = (at: number) => new Date(at).toLocaleString();
+const ScheduleSchema = Type.Object({
+  action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
+  in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (1m to 366d)" })),
+  every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (1m to 366d)" })),
+  prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000, description: "create: the message that is sent to you when it is due" })),
+  id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
+});
 const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${item.every / 60_000}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt}`;
 
 /**
@@ -206,6 +214,35 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  pi.registerTool({
+    name: "schedule",
+    label: "Schedule",
+    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one. A due prompt arrives as a user message once Pi is idle, and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
+    promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
+    parameters: ScheduleSchema,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      ctxRef = ctx;
+      const { harness } = await ensure(ctx);
+      const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
+      if (params.action === "list") {
+        const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
+        return { content: [{ type: "text" as const, text: schedules.length ? schedules.map(describe).join("\n") : "No schedules." }], details: { schedules } };
+      }
+      if (params.action === "cancel") {
+        if (!params.id) throw new Error("cancel requires id");
+        const removed = await removeSchedule(harness, params.id);
+        if (!removed) throw new Error(`No schedule ${params.id}`);
+        return { ...text(`Cancelled ${removed.id}.`), details: { id: removed.id } };
+      }
+      if ((params.in === undefined) === (params.every === undefined)) throw new Error("create requires exactly one of in or every");
+      if (!params.prompt?.trim()) throw new Error("create requires prompt");
+      const duration = (params.in ?? params.every)!, ms = parseDuration(duration);
+      if (!ms) throw new Error(`${duration} is not a duration from 1m to 366d, such as 30m, 2h or 1d`);
+      const firstAt = Date.now() + ms;
+      const id = await addSchedule(harness, params.prompt.trim(), firstAt, params.every === undefined ? undefined : ms);
+      return { ...text(`Scheduled ${id} ${params.every === undefined ? "in" : "every"} ${duration}; first at ${when(firstAt)}.`), details: { id, firstAt } };
+    },
+  });
   pi.registerCommand("schedule", {
     description: "Durable reminders: in <30m|2h|1d> <prompt>, every <dur> <prompt>, list, cancel <id>",
     handler: async (args, ctx) => {
