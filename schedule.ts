@@ -2,11 +2,14 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { defineDoc, defineTask, type Harness, type TaskId } from "@earendil-works/pi-durable";
 
-export type Schedule = { id: string; taskId: number; prompt: string; every?: number; nextAt: number; fires: number; due: boolean };
+/** `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's. */
+export type Schedule = { id: string; taskId: number; prompt: string; every?: number; nextAt: number; fires: number; due: boolean; by?: "model" };
 export type ScheduleState = { schedules: Schedule[] } & Record<string, JsonValue>;
 export const Schedules = defineDoc<ScheduleState>({ kind: "schedule.state", version: 1, scope: "session", initial: () => ({ schedules: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 32 });
 
 export const MIN_INTERVAL_MS = 60_000;
+/** A model that is prompt-injected could otherwise register timers without end, each repeat costing a turn. */
+export const MAX_SCHEDULES = 20;
 export const MAX_DELAY_MS = 366 * 24 * 60 * 60 * 1000;
 const UNITS: Record<string, number> = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
@@ -48,13 +51,15 @@ export const Timer = defineTask<{ id: string }, { phase: "sleep" } | { phase: "f
   abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
-export async function addSchedule(harness: Harness, prompt: string, firstAt: number, every?: number) {
+export async function addSchedule(harness: Harness, prompt: string, firstAt: number, every?: number, by?: "model") {
   const id = crypto.randomUUID().slice(0, 8);
   // Tasks live in a conversation; the root one holds every timer.
   const root = await harness.root(C);
   await harness.commit(async (tx) => {
+    const state = await tx.doc(Schedules);
+    if (state.schedules.length >= MAX_SCHEDULES) throw new Error(`At most ${MAX_SCHEDULES} schedules are allowed; cancel one first`);
     const taskId = await tx.createTask(Timer, { id }, { ownership: { kind: "conversation" }, conversationId: root.id, background: true });
-    (await tx.doc(Schedules)).schedules.push({ id, taskId, prompt, ...(every ? { every } : {}), nextAt: firstAt, fires: 0, due: false });
+    state.schedules.push({ id, taskId, prompt, ...(every ? { every } : {}), ...(by ? { by } : {}), nextAt: firstAt, fires: 0, due: false });
   }, C);
   return id;
 }

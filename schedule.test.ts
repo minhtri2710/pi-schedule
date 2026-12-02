@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { addSchedule, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer } from "./schedule.ts";
+import { addSchedule, MAX_SCHEDULES, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer } from "./schedule.ts";
 
 test("durations accept one minute to a year and reject the rest", () => {
   assert.equal(parseDuration("30m"), 1_800_000);
@@ -99,12 +99,12 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
 
 /** The extension on a session in `dir` (memory when empty), with the store it shares across instances. */
 function harnessFor(dir: string, session = crypto.randomUUID()) {
-  const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), tools = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [];
-  const env = { idle: true, send: (text: string) => { sent.push(text); } };
+  const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), tools = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [], custom: { customType: string; content: string; options: any }[] = [];
+  const env = { idle: true, send: (text: string) => { sent.push(text); }, sendMessage: (message: { customType: string; content: string }, options: any) => { custom.push({ ...message, options }); } };
   const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} }, isIdle: () => env.idle };
-  return { env, sent, statuses, ctx, load: async () => {
+  return { env, sent, custom, statuses, ctx, load: async () => {
     const { default: extension } = await import("./index.ts");
-    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: (tool: any) => tools.set(tool.name, tool), sendUserMessage: (text: string) => env.send(text) } as any);
+    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: (tool: any) => tools.set(tool.name, tool), sendUserMessage: (text: string) => env.send(text), sendMessage: (message: any, options: any) => env.sendMessage(message, options) } as any);
     return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx), tool: (params: object) => tools.get("schedule").execute("id", params, undefined, undefined, ctx) };
   } };
 }
@@ -112,8 +112,8 @@ const shared = async () => { const all = (globalThis as any)[Symbol.for("pi-sche
 const markDue = (harness: Harness) => harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
 const until = async (check: () => boolean) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); };
 
-test("the schedule tool creates, lists and cancels schedules, refuses bad input, and a created one is delivered like a command's", async () => {
-  const { env, sent, load } = harnessFor("");
+test("the schedule tool creates, lists and cancels schedules, refuses bad input, and a created one is delivered as the model's own message", async () => {
+  const { env, sent, custom, load } = harnessFor("");
   const ext = await load();
   try {
     const created = await ext.tool({ action: "create", in: "30m", prompt: "check CI" });
@@ -130,11 +130,13 @@ test("the schedule tool creates, lists and cancels schedules, refuses bad input,
     await assert.rejects(ext.tool({ action: "create", in: "30m", prompt: "  " }), /requires prompt/);
     await assert.rejects(ext.tool({ action: "cancel" }), /requires id/);
     await assert.rejects(ext.tool({ action: "cancel", id: "nope" }), /No schedule nope/);
-    // It is delivered through the same path as /schedule.
+    // Delivered as a custom message, not as the user's: pi-guards reads only user messages as what the user asked for.
     await markDue(await (await shared()).harness);
     ext.emit("agent_settled");
-    await until(() => sent.length > 0);
-    assert.match(sent[0], new RegExp(`^\\[scheduled \\w+\\] (check CI|poll)$`));
+    await until(() => custom.length > 0);
+    assert.deepEqual(sent, []);
+    assert.match(custom[0].content, new RegExp(`^\\[scheduled \\w+\\] (check CI|poll)$`));
+    assert.deepEqual([custom[0].customType, custom[0].options], ["pi-schedule", { deliverAs: "followUp", triggerTurn: true }]);
     // Whichever was delivered, the other is still scheduled; a repeating one stays listed until cancelled.
     const left = (await ext.tool({ action: "list" })).content[0].text;
     const remaining = /^(\w+) ·/.exec(left)?.[1];
@@ -144,6 +146,49 @@ test("the schedule tool creates, lists and cancels schedules, refuses bad input,
     await ext.emit("session_shutdown", { reason: "quit" });
   }
   void env;
+});
+
+test("at most MAX_SCHEDULES schedules exist at once, from the tool or the command", async () => {
+  const { load } = harnessFor("");
+  const ext = await load();
+  try {
+    for (let i = 0; i < MAX_SCHEDULES; i++) await ext.tool({ action: "create", every: "1d", prompt: `p${i}` });
+    await assert.rejects(ext.tool({ action: "create", every: "1m", prompt: "one more" }), /At most 20 schedules/);
+    await assert.rejects(ext.run("every 1m one more"), /At most 20 schedules/);
+    const open = await shared();
+    assert.equal((await open.harness.snapshot(Schedules, C))!.schedules.length, MAX_SCHEDULES, "the refused create stored no timer");
+    const first = /^(\w+) ·/.exec((await ext.tool({ action: "list" })).content[0].text)![1];
+    await ext.tool({ action: "cancel", id: first });
+    await ext.tool({ action: "create", in: "1h", prompt: "fits again" });
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a model-created prompt that starts is confirmed by its custom message, and one Pi never starts is put back", async () => {
+  const { env, custom, load } = harnessFor("");
+  const ext = await load();
+  try {
+    env.idle = false;
+    await ext.tool({ action: "create", in: "1h", prompt: "model reminder" });
+    const open = await shared();
+    const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due, item.fires]);
+    env.idle = true;
+    await markDue(open.harness);
+    ext.emit("agent_settled");
+    await until(() => custom.length > 0);
+    env.idle = false;
+    await ext.emit("agent_settled");
+    assert.deepEqual(await left(), [["model reminder", true, 0]], "no message started: put back");
+    env.sendMessage = (message) => { custom.push({ ...message, options: {} }); void ext.emit("message_start", { message: { role: "custom", content: message.content } }); };
+    env.idle = true;
+    await ext.emit("agent_settled");
+    await until(() => custom.length > 1);
+    await ext.emit("agent_settled");
+    assert.deepEqual(await left(), [], "a started message confirms the delivery");
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
 });
 
 test("a schedule that falls due while a delivery runs is delivered, not dropped", async () => {

@@ -108,7 +108,12 @@ export default function (pi: ExtensionAPI) {
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
           unconfirmed = { harness, due };
-          try { pi.sendUserMessage(`[scheduled ${due.id}] ${due.prompt}`, { deliverAs: "followUp" }); }
+          // A model-created prompt is not the user's words: it goes in as a custom message, which pi-guards does not take for what the user asked.
+          try {
+            const text = `[scheduled ${due.id}] ${due.prompt}`;
+            if (due.by === "model") pi.sendMessage({ customType: "pi-schedule", content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
+            else pi.sendUserMessage(text, { deliverAs: "followUp" });
+          }
           catch (error) { unconfirmed = undefined; paused = true; await restoreDue(harness, due); throw error; }
           return;
         }
@@ -167,8 +172,8 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("message_start", (event) => {
     const { message } = event;
-    if (!unconfirmed || message.role !== "user") return;
-    const text = typeof message.content === "string" ? message.content : message.content.map((part) => part.type === "text" ? part.text : "").join("");
+    if (!unconfirmed || (message.role !== "user" && message.role !== "custom")) return;
+    const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
     if (text.startsWith(`[scheduled ${unconfirmed.due.id}] `)) unconfirmed = undefined;
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
@@ -217,7 +222,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "schedule",
     label: "Schedule",
-    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one. A due prompt arrives as a user message once Pi is idle, and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
+    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one. A due prompt arrives as a message once Pi is idle (at most 20 schedules at once), and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -239,7 +244,7 @@ export default function (pi: ExtensionAPI) {
       const duration = (params.in ?? params.every)!, ms = parseDuration(duration);
       if (!ms) throw new Error(`${duration} is not a duration from 1m to 366d, such as 30m, 2h or 1d`);
       const firstAt = Date.now() + ms;
-      const id = await addSchedule(harness, params.prompt.trim(), firstAt, params.every === undefined ? undefined : ms);
+      const id = await addSchedule(harness, params.prompt.trim(), firstAt, params.every === undefined ? undefined : ms, "model");
       return { ...text(`Scheduled ${id} ${params.every === undefined ? "in" : "every"} ${duration}; first at ${when(firstAt)}.`), details: { id, firstAt } };
     },
   });
