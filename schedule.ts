@@ -3,7 +3,7 @@ import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { defineDoc, defineTask, type Harness, type TaskId } from "@earendil-works/pi-durable";
 
 /** `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's. */
-export type Schedule = { id: string; taskId: number; prompt: string; every?: number; nextAt: number; fires: number; due: boolean; by?: "model" };
+export type Schedule = { id: string; taskId: number; prompt: string; every?: number; nextAt: number; fires: number; due: boolean; dueAt?: number; by?: "model" };
 export type ScheduleState = { schedules: Schedule[] } & Record<string, JsonValue>;
 export const Schedules = defineDoc<ScheduleState>({ kind: "schedule.state", version: 1, scope: "session", initial: () => ({ schedules: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 32 });
 
@@ -40,6 +40,8 @@ export const Timer = defineTask<{ id: string }, { phase: "sleep" } | { phase: "f
         const state = await tx.doc(Schedules);
         const schedule = state.schedules.find((item) => item.id === task.input.id);
         if (!schedule) return { status: "terminal", outcome: { status: "completed", result: null } };
+        // nextAt moves on at once, so the first time it was due is kept for the order of delivery.
+        if (!schedule.due) schedule.dueAt = schedule.nextAt;
         schedule.due = true;
         if (!schedule.every) return { status: "terminal", outcome: { status: "completed", result: null } };
         const now = runtime.now();
@@ -81,11 +83,13 @@ export async function removeSchedule(harness: Harness, id: string) {
 export async function takeDue(harness: Harness): Promise<Schedule | undefined> {
   return harness.commit(async (tx) => {
     const state = await tx.doc(Schedules);
-    const schedule = state.schedules.filter((item) => item.due).sort((a, b) => a.nextAt - b.nextAt)[0];
+    const schedule = state.schedules.filter((item) => item.due).sort((a, b) => (a.dueAt ?? a.nextAt) - (b.dueAt ?? b.nextAt))[0];
     if (!schedule) return undefined;
-    schedule.due = false;
-    schedule.fires += 1;
     const taken = { ...schedule };
+    schedule.due = false;
+    delete schedule.dueAt;
+    schedule.fires += 1;
+    taken.fires = schedule.fires;
     if (!schedule.every) state.schedules = state.schedules.filter((item) => item.id !== schedule.id);
     return taken;
   }, C);
@@ -95,7 +99,7 @@ export async function takeDue(harness: Harness): Promise<Schedule | undefined> {
 export async function restoreDue(harness: Harness, taken: Schedule) {
   await harness.commit(async (tx) => {
     const state = await tx.doc(Schedules), schedule = state.schedules.find((item) => item.id === taken.id);
-    if (schedule) { schedule.due = true; schedule.fires = Math.max(0, schedule.fires - 1); }
+    if (schedule) { schedule.due = true; schedule.dueAt = taken.dueAt; schedule.fires = Math.max(0, schedule.fires - 1); }
     // Only a one-shot leaves the list when taken; a repeating one missing here was cancelled.
     else if (!taken.every) state.schedules.push({ ...taken, due: true, fires: taken.fires - 1 });
   }, C);

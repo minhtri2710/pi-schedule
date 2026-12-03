@@ -12,8 +12,12 @@ const STATUS = "pi-schedule";
 const OPEN_KEY = Symbol.for("pi-schedule.open");
 const CLOSING_KEY = Symbol.for("pi-schedule.closing");
 const opened = () => ((globalThis as Record<symbol, Map<string, Promise<Open>> | undefined>)[OPEN_KEY] ??= new Map());
+// Stores a reload left open for the next instance: only these are closed when no instance takes them over.
+const RETAINED_KEY = Symbol.for("pi-schedule.retained");
+const retained = () => ((globalThis as Record<symbol, Set<string> | undefined>)[RETAINED_KEY] ??= new Set());
 const closing = () => ((globalThis as Record<symbol, Map<string, Promise<void>> | undefined>)[CLOSING_KEY] ??= new Map());
 
+const CONFIRM_MS = 15_000;
 const when = (at: number) => new Date(at).toLocaleString();
 const ScheduleSchema = Type.Object({
   action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
@@ -22,7 +26,7 @@ const ScheduleSchema = Type.Object({
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
-const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${item.every / 60_000}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
+const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${Number((item.every / 60_000).toFixed(2))}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
 
 /**
  * Durable reminders and repeating prompts for one Pi session. Timers are pi-durable tasks asleep in a SQLite store next
@@ -43,7 +47,9 @@ export default function (pi: ExtensionAPI) {
   let paused = false;
   // A prompt sent but not yet seen starting. Pi rejects a send (no credentials, compaction) asynchronously and tells only
   // the user, so a prompt still unseen when the agent settles or the session ends is put back.
-  let unconfirmed: { harness: Harness; due: Schedule } | undefined;
+  // Pi gives the extension no sign of that rejection, so the wait is bounded: past CONFIRM_MS the prompt is put back and sending pauses until the next settled agent.
+  // shortcut: a start later than CONFIRM_MS is delivered twice; upgrade when Pi reports a rejected send to the extension.
+  let unconfirmed: { harness: Harness; due: Schedule; timer: ReturnType<typeof setTimeout> } | undefined;
   // A run is active from agent_start until our agent_settled handler: Pi reports idle while earlier handlers of that event still await, and a prompt sent then is deferred, not started.
   let running = false;
 
@@ -80,19 +86,29 @@ export default function (pi: ExtensionAPI) {
       shared.catch(() => { if (store.get(key) === shared) store.delete(key); });
     }
     const current: Open = await shared;
+    retained().delete(key);
     if (gen !== generation) return current;
-    const watch = (await current.harness.watchDoc(Schedules, C))!;
-    if (gen !== generation) { await watch.stop().catch(() => {}); return current; }
-    watch.start(async (call) => { if (gen === generation && call.kind === "value") { status(call.value.schedules); kick(); } });
-    status(watch.value.schedules);
-    const prevStop = stopWatch;
-    stopWatch = () => watch.stop();
-    await prevStop?.();
+    try {
+      const watch = (await current.harness.watchDoc(Schedules, C))!;
+      if (gen !== generation) { await watch.stop().catch(() => {}); return current; }
+      watch.start(async (call) => { if (gen === generation && call.kind === "value") { status(call.value.schedules); kick(); } });
+      status(watch.value.schedules);
+      const prevStop = stopWatch;
+      stopWatch = () => watch.stop();
+      await prevStop?.();
+    } catch (error) {
+      // This session's store only: the harness and lock go now, and a retry opens a fresh one.
+      stopWatch = undefined;
+      await closeSession(shared, key, undefined, () => undefined, undefined).catch(() => {});
+      throw error;
+    }
     return current;
   }
 
   function status(schedules: readonly Schedule[]) {
     const next = schedules.reduce<number | undefined>((min, item) => min === undefined || item.nextAt < min ? item.nextAt : min, undefined);
+    // A failure shown in the status bar stays until the next settled agent.
+    if (paused) return;
     ctxRef?.ui.setStatus(STATUS, schedules.length ? `schedule ${schedules.length} · next ${next ? when(next) : "-"}` : undefined);
   }
 
@@ -110,14 +126,16 @@ export default function (pi: ExtensionAPI) {
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
-          unconfirmed = { harness, due };
+          const sent = { harness, due, timer: setTimeout(() => { if (unconfirmed !== sent) return; paused = true; report(new Error(`pi-schedule: ${due.id} was not seen starting; it is put back until the next run.`)); putBack().catch(report); }, CONFIRM_MS) };
+          sent.timer.unref?.();
+          unconfirmed = sent;
           // A model-created prompt is not the user's words: it goes in as a custom message, which pi-guards does not take for what the user asked.
           try {
             const text = `[scheduled ${due.id}] ${due.prompt}`;
             if (due.by === "model") pi.sendMessage({ customType: "pi-schedule", content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
             else pi.sendUserMessage(text, { deliverAs: "followUp" });
           }
-          catch (error) { unconfirmed = undefined; paused = true; await restoreDue(harness, due); throw error; }
+          catch (error) { clearTimeout(sent.timer); unconfirmed = undefined; paused = true; await restoreDue(harness, due); throw error; }
           return;
         }
         if (!rerun) return;
@@ -125,16 +143,19 @@ export default function (pi: ExtensionAPI) {
     })().finally(() => { delivering = undefined; });
     return delivering;
   }
-  const putBack = async () => { const lost = unconfirmed; unconfirmed = undefined; if (lost) await restoreDue(lost.harness, lost.due); };
+  // Detaches the unconfirmed prompt at once, so a session switch cannot hand it to the next session's delivery.
+  const detach = () => { const lost = unconfirmed; unconfirmed = undefined; if (lost) clearTimeout(lost.timer); return lost; };
+  const restore = async (lost: { harness: Harness; due: Schedule } | undefined) => { if (lost) await restoreDue(lost.harness, lost.due); };
+  const putBack = () => restore(detach());
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
 
-  function closeSession(prevOpen: Promise<Open>, prevKey: string, prevStop: (() => Promise<unknown>) | undefined, prevDelivering: () => Promise<void> | undefined): Promise<void> {
+  function closeSession(prevOpen: Promise<Open>, prevKey: string, prevStop: (() => Promise<unknown>) | undefined, prevDelivering: () => Promise<void> | undefined, lost: { harness: Harness; due: Schedule } | undefined): Promise<void> {
     const run = (async () => {
       const current = await prevOpen.catch(() => undefined);
       await prevStop?.().catch(() => {});
       await prevDelivering()?.catch(() => {});
-      if (current && unconfirmed?.harness === current.harness) await putBack().catch(report);
+      await restore(lost).catch(report);
       if (!current) return;
       const store = opened();
       if (await store.get(prevKey)?.catch(() => undefined) === current) store.delete(prevKey);
@@ -145,20 +166,32 @@ export default function (pi: ExtensionAPI) {
     return tracked;
   }
 
+  // A reload keeps its store open for the next instance; one that never reopens that session leaves it here, with its lock.
+  function closeStrays(except?: string) {
+    for (const key of [...retained()]) {
+      const stray = opened().get(key);
+      if (!stray || key === except || closing().has(key)) { if (!stray) retained().delete(key); continue; }
+      retained().delete(key);
+      const done = closeSession(stray, key, undefined, () => undefined, undefined).catch(() => {}).finally(() => { pendingCloses.delete(done); });
+      pendingCloses.add(done);
+    }
+  }
+
   const ensure = (ctx: ExtensionContext) => {
     const key = storeKey(ctx);
     if (open && openKey !== key) {
       generation++;
-      const prevOpen = open, prevKey = openKey!, prevStop = stopWatch, prevDelivering = delivering;
+      const prevOpen = open, prevKey = openKey!, prevStop = stopWatch, prevDelivering = delivering, lost = detach();
       stopWatch = undefined;
       open = undefined;
       openKey = undefined;
       paused = false;
       ctx.ui.setStatus(STATUS, undefined);
-      const done = closeSession(prevOpen, prevKey, prevStop, () => prevDelivering).catch(() => {}).finally(() => { pendingCloses.delete(done); });
+      const done = closeSession(prevOpen, prevKey, prevStop, () => prevDelivering, lost).catch(() => {}).finally(() => { pendingCloses.delete(done); });
       pendingCloses.add(done);
     }
     if (!open) {
+      closeStrays(key);
       const gen = generation;
       openKey = key;
       const opening = openFor(ctx, gen).catch((error) => { if (open === opening) { open = undefined; openKey = undefined; } throw error; });
@@ -179,7 +212,7 @@ export default function (pi: ExtensionAPI) {
     const { message } = event;
     if (!unconfirmed || (message.role !== "user" && message.role !== "custom")) return;
     const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
-    if (text.startsWith(`[scheduled ${unconfirmed.due.id}] `)) unconfirmed = undefined;
+    if (text.startsWith(`[scheduled ${unconfirmed.due.id}] `)) detach();
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {
@@ -205,14 +238,17 @@ export default function (pi: ExtensionAPI) {
     openKey = undefined;
     stopWatch = undefined;
     paused = false;
+    const lost = detach();
     try {
       if (prevOpen && event.reason === "reload") {
         // The store and its lock stay open for the next instance.
+        retained().add(prevKey!);
         const current = await prevOpen.catch(() => undefined);
         await stop?.().catch(() => {});
         await delivering?.catch(() => {});
-        if (current && unconfirmed?.harness === current.harness) await putBack().catch(report);
-      } else if (prevOpen) await closeSession(prevOpen, prevKey!, stop, () => delivering);
+        await restore(lost).catch(report);
+      } else if (prevOpen) await closeSession(prevOpen, prevKey!, stop, () => delivering, lost);
+      if (event.reason !== "reload") closeStrays();
     } finally {
       if (pendingCloses.size) await Promise.allSettled([...pendingCloses]);
     }
@@ -251,9 +287,14 @@ export default function (pi: ExtensionAPI) {
     description: "Durable reminders: in <30m|2h|1d> <prompt>, every <dur> <prompt>, list, cancel <id>",
     handler: async (args, ctx) => {
       ctxRef = ctx;
-      const { harness } = await ensure(ctx);
       const [verb = "list", amount = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-      const prompt = rest.join(" ").trim();
+      // The prompt keeps its own spacing and newlines: it is the text that gets sent.
+      const prompt = args.trim().replace(/^\S+\s+\S+\s*/, "");
+      const ms = parseDuration(amount);
+      const usage = "Usage: /schedule in|every <1m..366d, e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>";
+      if (verb !== "list" && verb !== "cancel" && ((verb !== "in" && verb !== "every") || !ms || !prompt)) return ctx.ui.notify(usage, "warning");
+      if (verb === "cancel" && !amount) return ctx.ui.notify(usage, "warning");
+      const { harness } = await ensure(ctx);
       if (verb === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
         return ctx.ui.notify(schedules.length ? schedules.map(describe).join("\n") : "No schedules.", "info");
@@ -262,10 +303,8 @@ export default function (pi: ExtensionAPI) {
         const removed = await removeSchedule(harness, amount);
         return ctx.ui.notify(removed ? `Cancelled ${removed.id}.` : `No schedule ${amount}.`, removed ? "info" : "warning");
       }
-      const ms = parseDuration(amount);
-      if ((verb !== "in" && verb !== "every") || !ms || !prompt) return ctx.ui.notify("Usage: /schedule in|every <1m..366d, e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>", "warning");
-      const firstAt = Date.now() + ms;
-      const id = await addSchedule(harness, prompt, firstAt, verb === "every" ? ms : undefined);
+      const firstAt = Date.now() + ms!;
+      const id = await addSchedule(harness, prompt, firstAt, verb === "every" ? ms! : undefined);
       ctx.ui.notify(`Scheduled ${id} ${verb} ${amount}; first at ${when(firstAt)}.`, "info");
     },
   });
