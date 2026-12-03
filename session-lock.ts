@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { link, readFile, unlink, writeFile } from "node:fs/promises";
+import { link, readFile, stat, unlink, writeFile } from "node:fs/promises";
 
 // This file installs standalone with its package, so no shared module can hold it: pi-orchestrator, pi-swarm,
 // pi-teamwork and pi-schedule carry byte-identical copies, and each package's sync.test.ts fails when they drift.
@@ -46,7 +46,13 @@ export async function acquireLock(lockPath: string): Promise<void> {
 /** Acquires `lockPath` with this process's id; the release removes it only while it still names this process. */
 export async function acquireSessionLock(lockPath: string): Promise<() => Promise<void>> {
   await acquireLock(lockPath);
+  const ino = (await stat(lockPath).catch(() => undefined))?.ino;
+  let released = false;
   return async () => {
+    if (released) return;
+    released = true;
+    // Only the file this acquisition created: after a release the same pid may own a newer lock.
+    if (ino === undefined || (await stat(lockPath).catch(() => undefined))?.ino !== ino) return;
     const owner = Number(await readFile(lockPath, "utf8").catch(() => ""));
     if (owner === process.pid) await unlink(lockPath).catch((error: any) => { if (error.code !== "ENOENT") throw error; });
   };

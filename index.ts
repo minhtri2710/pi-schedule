@@ -22,7 +22,7 @@ const ScheduleSchema = Type.Object({
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
-const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${item.every / 60_000}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt}`;
+const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${item.every / 60_000}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
 
 /**
  * Durable reminders and repeating prompts for one Pi session. Timers are pi-durable tasks asleep in a SQLite store next
@@ -44,6 +44,8 @@ export default function (pi: ExtensionAPI) {
   // A prompt sent but not yet seen starting. Pi rejects a send (no credentials, compaction) asynchronously and tells only
   // the user, so a prompt still unseen when the agent settles or the session ends is put back.
   let unconfirmed: { harness: Harness; due: Schedule } | undefined;
+  // A run is active from agent_start until our agent_settled handler: Pi reports idle while earlier handlers of that event still await, and a prompt sent then is deferred, not started.
+  let running = false;
 
   function storeKey(ctx: ExtensionContext) {
     return databasePath(ctx, "pi-schedule").path;
@@ -100,10 +102,11 @@ export default function (pi: ExtensionAPI) {
       for (;;) {
         rerun = false;
         const gen = generation;
-        if (paused || unconfirmed || !open || !ctxRef?.isIdle()) return;
+        if (paused || unconfirmed || running || !open || !ctxRef?.isIdle()) return;
         const { harness } = await open;
         if (gen !== generation) return;
         const due = await takeDue(harness);
+        if (gen !== generation) { if (due) await restoreDue(harness, due); return; }
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
@@ -126,11 +129,11 @@ export default function (pi: ExtensionAPI) {
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
 
-  function closeSession(prevOpen: Promise<Open>, prevKey: string, prevStop: (() => Promise<unknown>) | undefined, prevDelivering: Promise<void> | undefined): Promise<void> {
+  function closeSession(prevOpen: Promise<Open>, prevKey: string, prevStop: (() => Promise<unknown>) | undefined, prevDelivering: () => Promise<void> | undefined): Promise<void> {
     const run = (async () => {
       const current = await prevOpen.catch(() => undefined);
       await prevStop?.().catch(() => {});
-      await prevDelivering?.catch(() => {});
+      await prevDelivering()?.catch(() => {});
       if (current && unconfirmed?.harness === current.harness) await putBack().catch(report);
       if (!current) return;
       const store = opened();
@@ -152,7 +155,7 @@ export default function (pi: ExtensionAPI) {
       openKey = undefined;
       paused = false;
       ctx.ui.setStatus(STATUS, undefined);
-      const done = closeSession(prevOpen, prevKey, prevStop, prevDelivering).catch(() => {}).finally(() => { pendingCloses.delete(done); });
+      const done = closeSession(prevOpen, prevKey, prevStop, () => prevDelivering).catch(() => {}).finally(() => { pendingCloses.delete(done); });
       pendingCloses.add(done);
     }
     if (!open) {
@@ -164,8 +167,10 @@ export default function (pi: ExtensionAPI) {
     return open;
   };
 
+  pi.on("agent_start", () => { running = true; });
   pi.on("session_start", (_event, ctx) => {
     ctxRef = ctx;
+    running = false;
     const opening = ensure(ctx);
     const gen = generation;
     void opening.then(() => gen === generation ? deliver() : undefined).catch((error) => { if (gen === generation) ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)); });
@@ -178,6 +183,7 @@ export default function (pi: ExtensionAPI) {
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {
+    running = false;
     await putBack().catch(report);
     const wasPaused = paused;
     paused = false;
@@ -192,28 +198,21 @@ export default function (pi: ExtensionAPI) {
     }
   });
   pi.on("session_shutdown", async (event) => {
-    const prevOpen = open, prevKey = openKey;
+    // First, so a delivery or an open that is awaiting meanwhile sees the session gone.
+    generation++;
+    const prevOpen = open, prevKey = openKey, stop = stopWatch;
+    open = undefined;
+    openKey = undefined;
+    stopWatch = undefined;
+    paused = false;
     try {
-      if (prevOpen) {
+      if (prevOpen && event.reason === "reload") {
+        // The store and its lock stay open for the next instance.
         const current = await prevOpen.catch(() => undefined);
-        open = undefined;
-        openKey = undefined;
-        // Taken before the wait, so a watcher an open starts meanwhile is not dropped unstopped.
-        const stop = stopWatch;
-        stopWatch = undefined;
         await stop?.().catch(() => {});
         await delivering?.catch(() => {});
-        generation++;
-        paused = false;
         if (current && unconfirmed?.harness === current.harness) await putBack().catch(report);
-        if (current && event.reason !== "reload") {
-          const store = opened();
-          if (await store.get(prevKey!)?.catch(() => undefined) === current) store.delete(prevKey!);
-          try { await current.harness.close(C); } finally { await current.release(); }
-        }
-      } else {
-        generation++;
-      }
+      } else if (prevOpen) await closeSession(prevOpen, prevKey!, stop, () => delivering);
     } finally {
       if (pendingCloses.size) await Promise.allSettled([...pendingCloses]);
     }

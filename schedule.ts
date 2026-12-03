@@ -43,7 +43,8 @@ export const Timer = defineTask<{ id: string }, { phase: "sleep" } | { phase: "f
         schedule.due = true;
         if (!schedule.every) return { status: "terminal", outcome: { status: "completed", result: null } };
         const now = runtime.now();
-        schedule.nextAt += Math.ceil((now - schedule.nextAt + 1) / schedule.every) * schedule.every;
+        // At least one slot: a wake a millisecond early, or a clock that went back, must still move nextAt.
+        schedule.nextAt += Math.max(1, Math.ceil((now - schedule.nextAt + 1) / schedule.every)) * schedule.every;
         return { status: "sleeping", until: schedule.nextAt, checkpoint: { phase: "fire" } };
       }, context);
     },

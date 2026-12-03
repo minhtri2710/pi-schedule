@@ -231,13 +231,16 @@ test("a prompt whose send fails stays due and goes out on the next settled turn;
   const gate = new Promise<void>((resolve) => { pass = resolve; });
   open.harness.commit = async (...args: any[]) => { await gate; return commit(...(args as [any, any])); };
   ext.emit("agent_settled");
+  // The delivery is inside its held take before the session ends.
+  await new Promise((resolve) => setTimeout(resolve, 20));
   let closed = false;
   const shutdown = Promise.resolve(ext.emit("session_shutdown", { reason: "quit" })).then(() => { closed = true; });
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(closed, false);
   pass();
   await shutdown;
-  assert.deepEqual(sent.map((text) => /standup/.test(text)), [true]);
+  // The delivery was taken before the session ended, so it is put back, not sent into it.
+  assert.deepEqual(sent, []);
 });
 
 test("a prompt Pi rejects after the send returns is put back; one that starts is not", async () => {
@@ -398,5 +401,66 @@ test("switching sessions closes the prior store and lock, clears paused state, a
     assert.deepEqual(await locks(), []);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a session that ends while its due schedule is being taken gets the schedule back instead of sending it", async () => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  env.idle = false;
+  await ext.run("in 30m standup");
+  const open = await shared();
+  await markDue(open.harness);
+  const commit = open.harness.commit.bind(open.harness);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let taking = false;
+  open.harness.commit = async (...args: any[]) => { if (taking) await gate; return (commit as any)(...args); };
+  taking = true;
+  env.idle = true;
+  const settled = ext.emit("agent_settled");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const shutdown = ext.emit("session_shutdown", { reason: "reload" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  taking = false;
+  release();
+  await Promise.all([settled, shutdown]);
+  assert.deepEqual(sent, [], "nothing is sent into a session that ended");
+  assert.deepEqual((await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due]), [["standup", true]]);
+  // The reload left the store open for the next instance, which quits and closes it.
+  const next = await load();
+  env.idle = false;
+  await next.emit("session_start");
+  await next.emit("session_shutdown", { reason: "quit" });
+});
+
+test("a schedule's prompt is listed without its control characters", async () => {
+  const { load } = harnessFor("");
+  const ext = await load();
+  try {
+    await ext.tool({ action: "create", in: "30m", prompt: "wake\u001b]0;x\u0007 up\nnext" });
+    const listed = (await ext.tool({ action: "list" })).content[0].text as string;
+    assert.match(listed, /wake\]0;x up\n\s*next|wake\]0;x up/);
+    assert.doesNotMatch(listed, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+  } finally { await ext.emit("session_shutdown", { reason: "quit" }); }
+});
+
+test("a schedule that falls due while Pi is still settling a run is sent once, after the run settled", async () => {
+  const { custom, load } = harnessFor("");
+  const ext = await load();
+  try {
+    await ext.emit("session_start", { reason: "startup" });
+    await ext.tool({ action: "create", in: "30m", prompt: "once only" });
+    // Pi reports idle while earlier agent_settled handlers still await, and the prompt sent then is deferred: no message starts.
+    await ext.emit("agent_start");
+    await markDue(await (await shared()).harness);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(custom, []);
+    await ext.emit("agent_settled");
+    await until(() => custom.length > 0);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(custom.length, 1);
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
   }
 });
