@@ -5,7 +5,7 @@ import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
 import { addSchedule, MAX_PROMPT_CHARS, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
-import { databasePath, openSessionStore } from "pi-durable-shared/session-store";
+import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
 
 type Open = { harness: Harness; release: () => Promise<void> };
 const STATUS = "pi-schedule";

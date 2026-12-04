@@ -101,7 +101,7 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
 });
 
 test("a reload that loads index.ts again finds the store and lock the old copy opened, and quitting releases the lock", async () => {
-  const { loadTwice } = await import("pi-durable-shared/testing");
+  const { loadTwice } = await import("@minhtri2710/pi-durable-shared/testing");
   const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
   const dir = await mkdtemp(join(tmpdir(), "schedule-twice-"));
   const notes: string[] = [];
