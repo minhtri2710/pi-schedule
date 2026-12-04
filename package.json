@@ -18,8 +18,9 @@
     "typebox": "*"
   },
   "scripts": {
-    "test": "node --test *.test.ts",
-    "typecheck": "tsc -p ."
+    "test": "npm run lint:state && node --test *.test.ts",
+    "typecheck": "tsc -p .",
+    "lint:state": "pi-lint-state"
   },
   "pi": {
     "extensions": [

@@ -100,6 +100,30 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
   }
 });
 
+test("a reload that loads index.ts again finds the store and lock the old copy opened, and quitting releases the lock", async () => {
+  const { loadTwice } = await import("pi-durable-shared/testing");
+  const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
+  const dir = await mkdtemp(join(tmpdir(), "schedule-twice-"));
+  const notes: string[] = [];
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "session-twice" }, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) }, isIdle: () => false };
+  const load = (module: typeof import("./index.ts")) => {
+    const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>();
+    module.default({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: () => {}, sendUserMessage: () => {} } as any);
+    return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx) };
+  };
+  try {
+    const first = load(older);
+    await first.run("in 30m standup");
+    await first.emit("session_shutdown", { reason: "reload" });
+    const second = load(newer);
+    await second.emit("session_start");
+    await second.run("list");
+    assert.match(notes.at(-1)!, /standup/, "the new copy reads what the old one stored");
+    await second.emit("session_shutdown", { reason: "quit" });
+    assert.equal((await readdir(dir)).find((name) => name.endsWith(".lock")), undefined);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 /** The extension on a session in `dir` (memory when empty), with the store it shares across instances. */
 function harnessFor(dir: string, session = crypto.randomUUID()) {
   const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), tools = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [], custom: { customType: string; content: string; options: any }[] = [];
