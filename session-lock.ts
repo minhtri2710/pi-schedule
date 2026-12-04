@@ -2,17 +2,19 @@ import { randomUUID } from "node:crypto";
 import { link, readFile, stat, unlink, writeFile } from "node:fs/promises";
 
 const errorCode = (error: unknown) => typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+const STALE_CLAIM_MS = 60_000;
 
 // This file installs standalone with its package, so no shared module can hold it: pi-orchestrator, pi-swarm,
 // pi-teamwork and pi-schedule carry byte-identical copies, and each package's sync.test.ts fails when they drift.
 
-/** Creates `lockPath` atomically with this process's pid, first removing a lock whose process is gone. */
-export async function acquireLock(lockPath: string): Promise<void> {
+/** Creates `lockPath` atomically with this process's pid, first removing a lock whose process is gone. Returns its inode. */
+export async function acquireLock(lockPath: string): Promise<number | undefined> {
   const staged = `${lockPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
   await writeFile(staged, String(process.pid), { mode: 0o600, flag: "wx" });
+  const ino = (await stat(staged).catch(() => undefined))?.ino;
   try {
     for (let attempt = 0; attempt < 5; attempt++) {
-      try { await link(staged, lockPath); return; }
+      try { await link(staged, lockPath); return ino; }
       catch (error: unknown) { if (errorCode(error) !== "EEXIST") throw error; }
       const contents = await readFile(lockPath, "utf8").catch((error: unknown) => { if (errorCode(error) === "ENOENT") return undefined; throw error; });
       if (contents === undefined) continue;
@@ -30,7 +32,14 @@ export async function acquireLock(lockPath: string): Promise<void> {
       try { await link(lockPath, claim); }
       catch (error: unknown) {
         if (errorCode(error) === "ENOENT") continue;
-        if (errorCode(error) === "EEXIST") throw new Error(`Durable runtime lock of exited pid ${pid} is being reclaimed; if no Pi opens this session, remove ${claim}`);
+        if (errorCode(error) === "EEXIST") {
+          const claimInfo = await stat(claim).catch(() => undefined);
+          if (claimInfo && Date.now() - claimInfo.mtimeMs >= STALE_CLAIM_MS) {
+            await unlink(claim).catch((unlinkErr: unknown) => { if (errorCode(unlinkErr) !== "ENOENT") throw unlinkErr; });
+            continue;
+          }
+          throw new Error(`Durable runtime lock of exited pid ${pid} is being reclaimed; if no Pi opens this session, remove ${claim}`);
+        }
         throw error;
       }
       try {
@@ -47,8 +56,7 @@ export async function acquireLock(lockPath: string): Promise<void> {
 
 /** Acquires `lockPath` with this process's id; the release removes it only while it still names this process. */
 export async function acquireSessionLock(lockPath: string): Promise<() => Promise<void>> {
-  await acquireLock(lockPath);
-  const ino = (await stat(lockPath).catch(() => undefined))?.ino;
+  const ino = await acquireLock(lockPath);
   let released = false;
   return async () => {
     if (released) return;

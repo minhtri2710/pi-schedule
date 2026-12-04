@@ -37,6 +37,8 @@ export async function openSessionStore(ctx: ExtensionContext, namespace: string)
     await file.close();
     await chmod(path, 0o600);
     storage = await openNodeSqliteStorage(path, { busyTimeoutMs: 5000 });
+    await chmod(`${path}-wal`, 0o600).catch(() => {});
+    await chmod(`${path}-shm`, 0o600).catch(() => {});
   } catch (error) { await storage?.close(BACKGROUND_CONTEXT).catch(() => {}); await releaseLock(); throw error; }
   return { storage, releaseLock, path, persistent };
 }
