@@ -9,7 +9,8 @@
   "license": "MIT",
   "dependencies": {
     "@earendil-works/chord": "1.8.0",
-    "@earendil-works/pi-durable": "1.8.0"
+    "@earendil-works/pi-durable": "1.8.0",
+    "pi-durable-shared": "github:minhtri2710/pi-durable-shared"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
