@@ -653,3 +653,25 @@ test("a store whose watcher fails to start is closed at once, another session's 
   await neighbour.emit("session_shutdown", { reason: "quit" });
   assert.deepEqual([...await locks(dir), ...await locks(other)], []);
 });
+
+test("review fixes: duration rounding, prompt char limit, extra args check, and lazy session_start", async (t) => {
+  assert.equal(parseDuration("1.1m"), 66_000);
+  const dir = await mkdtemp(join(tmpdir(), "schedule-lazy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { notes, load } = harnessFor(dir);
+  const ext = await load();
+  try {
+    await ext.emit("session_start", { reason: "startup" });
+    assert.deepEqual(await readdir(dir), [], "session_start creates no sqlite file when no schedule exists");
+    await ext.run("list extra");
+    await ext.run("cancel abc extra");
+    await ext.run(`in 30m ${"x".repeat(8001)}`);
+    assert.equal(notes.length, 3);
+    assert.match(notes[0]!, /^Usage:/);
+    assert.match(notes[1]!, /^Usage:/);
+    assert.match(notes[2]!, /8000/);
+    assert.deepEqual(await readdir(dir), [], "invalid commands open no store");
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});

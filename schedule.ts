@@ -11,12 +11,13 @@ export const MIN_INTERVAL_MS = 60_000;
 /** A model that is prompt-injected could otherwise register timers without end, each repeat costing a turn. */
 export const MAX_SCHEDULES = 20;
 export const MAX_DELAY_MS = 366 * 24 * 60 * 60 * 1000;
+export const MAX_PROMPT_CHARS = 8000;
 const UNITS: Record<string, number> = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 /** `30m`, `2h`, `1d`: milliseconds, or undefined outside one minute to a year. */
 export function parseDuration(text: string): number | undefined {
   const match = text.trim().match(/^(\d+(?:\.\d+)?)([smhd])$/i);
-  const ms = match ? Number(match[1]) * UNITS[match[2].toLowerCase()] : NaN;
+  const ms = match ? Math.round(Number(match[1]) * UNITS[match[2].toLowerCase()]) : NaN;
   return Number.isFinite(ms) && ms >= MIN_INTERVAL_MS && ms <= MAX_DELAY_MS ? ms : undefined;
 }
 
@@ -55,6 +56,7 @@ export const Timer = defineTask<{ id: string }, { phase: "sleep" } | { phase: "f
 });
 
 export async function addSchedule(harness: Harness, prompt: string, firstAt: number, every?: number, by?: "model") {
+  if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`Schedule prompt exceeds ${MAX_PROMPT_CHARS} characters`);
   const id = crypto.randomUUID().slice(0, 8);
   // Tasks live in a conversation; the root one holds every timer.
   const root = await harness.root(C);
@@ -99,8 +101,13 @@ export async function takeDue(harness: Harness): Promise<Schedule | undefined> {
 export async function restoreDue(harness: Harness, taken: Schedule) {
   await harness.commit(async (tx) => {
     const state = await tx.doc(Schedules), schedule = state.schedules.find((item) => item.id === taken.id);
-    if (schedule) { schedule.due = true; schedule.dueAt = taken.dueAt; schedule.fires = Math.max(0, schedule.fires - 1); }
+    if (schedule) {
+      schedule.due = true;
+      if (taken.dueAt !== undefined) schedule.dueAt = taken.dueAt;
+      else delete schedule.dueAt;
+      schedule.fires = Math.max(0, schedule.fires - 1);
+    }
     // Only a one-shot leaves the list when taken; a repeating one missing here was cancelled.
-    else if (!taken.every) state.schedules.push({ ...taken, due: true, fires: taken.fires - 1 });
+    else if (!taken.every) state.schedules.push({ ...taken, due: true, fires: Math.max(0, taken.fires - 1) });
   }, C);
 }

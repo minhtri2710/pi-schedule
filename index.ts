@@ -1,9 +1,10 @@
+import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
-import { addSchedule, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
+import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
+import { addSchedule, MAX_PROMPT_CHARS, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
 import { databasePath, openSessionStore } from "./session-store.ts";
 
 type Open = { harness: Harness; release: () => Promise<void> };
@@ -63,7 +64,7 @@ export default function (pi: ExtensionAPI) {
     try {
       const registry = createRegistry();
       registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
-      harness = await Harness.open(store.storage, { models: createModels(), registry }, C);
+      harness = await Harness.open(store.storage, { models: createModels(), registry, onReport: (r: Report) => report(r.error ?? r.kind) }, C);
       harness.resume();
       await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
       return { harness, release: store.releaseLock };
@@ -122,7 +123,11 @@ export default function (pi: ExtensionAPI) {
         const { harness } = await open;
         if (gen !== generation) return;
         const due = await takeDue(harness);
-        if (gen !== generation) { if (due) await restoreDue(harness, due); return; }
+        if (due && (gen !== generation || paused || unconfirmed || running || !open || !ctxRef?.isIdle())) {
+          await restoreDue(harness, due);
+          return;
+        }
+        if (gen !== generation) return;
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
@@ -177,19 +182,22 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  const closeActive = (ctx: ExtensionContext) => {
+    if (!open) return;
+    generation++;
+    const prevOpen = open, prevKey = openKey!, prevStop = stopWatch, prevDelivering = delivering, lost = detach();
+    stopWatch = undefined;
+    open = undefined;
+    openKey = undefined;
+    paused = false;
+    ctx.ui.setStatus(STATUS, undefined);
+    const done = closeSession(prevOpen, prevKey, prevStop, () => prevDelivering, lost).catch(() => {}).finally(() => { pendingCloses.delete(done); });
+    pendingCloses.add(done);
+  };
+
   const ensure = (ctx: ExtensionContext) => {
     const key = storeKey(ctx);
-    if (open && openKey !== key) {
-      generation++;
-      const prevOpen = open, prevKey = openKey!, prevStop = stopWatch, prevDelivering = delivering, lost = detach();
-      stopWatch = undefined;
-      open = undefined;
-      openKey = undefined;
-      paused = false;
-      ctx.ui.setStatus(STATUS, undefined);
-      const done = closeSession(prevOpen, prevKey, prevStop, () => prevDelivering, lost).catch(() => {}).finally(() => { pendingCloses.delete(done); });
-      pendingCloses.add(done);
-    }
+    if (open && openKey !== key) closeActive(ctx);
     if (!open) {
       closeStrays(key);
       const gen = generation;
@@ -204,6 +212,13 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => {
     ctxRef = ctx;
     running = false;
+    const db = databasePath(ctx, "pi-schedule");
+    const key = db.path;
+    if (db.persistent && !existsSync(key) && !opened().has(key) && !retained().has(key)) {
+      if (open && openKey !== key) closeActive(ctx);
+      closeStrays(key);
+      return;
+    }
     const opening = ensure(ctx);
     const gen = generation;
     void opening.then(() => gen === generation ? deliver() : undefined).catch((error) => { if (gen === generation) ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)); });
@@ -293,7 +308,9 @@ export default function (pi: ExtensionAPI) {
       const ms = parseDuration(amount);
       const usage = "Usage: /schedule in|every <1m..366d, e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>";
       if (verb !== "list" && verb !== "cancel" && ((verb !== "in" && verb !== "every") || !ms || !prompt)) return ctx.ui.notify(usage, "warning");
-      if (verb === "cancel" && !amount) return ctx.ui.notify(usage, "warning");
+      if (verb === "list" && (amount || rest.length)) return ctx.ui.notify(usage, "warning");
+      if (verb === "cancel" && (!amount || rest.length)) return ctx.ui.notify(usage, "warning");
+      if (prompt.length > MAX_PROMPT_CHARS) return ctx.ui.notify(`Schedule prompt exceeds ${MAX_PROMPT_CHARS} characters.`, "warning");
       const { harness } = await ensure(ctx);
       if (verb === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
