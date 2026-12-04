@@ -2,6 +2,8 @@
 
 Durable reminders and repeating prompts for a Pi session, built on `pi-durable`. Schedules survive restarts: each one is a durable task asleep in a SQLite store next to the session. A time that passes while Pi is closed fires once when the session opens again; a repeating schedule then moves to its next slot instead of firing every missed one.
 
+The session store and lock come from [pi-durable-shared](https://github.com/minhtri2710/pi-durable-shared); for a local checkout run `npm link ../pi-durable-shared` before `npm install`.
+
 ```sh
 cd <path-to>/pi-schedule && npm install --legacy-peer-deps
 pi install <path-to>/pi-schedule
