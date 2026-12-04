@@ -69,10 +69,12 @@ export async function addSchedule(harness: Harness, prompt: string, firstAt: num
   return id;
 }
 
-export async function removeSchedule(harness: Harness, id: string) {
+/** `by: "model"`: only a schedule the model created may go, so the model cannot cancel what the user set; refused otherwise. */
+export async function removeSchedule(harness: Harness, id: string, by?: "model") {
   const removed = await harness.commit(async (tx) => {
     const state = await tx.doc(Schedules);
     const schedule = state.schedules.find((item) => item.id === id);
+    if (schedule && by && schedule.by !== by) throw new Error("Schedule " + id + " was set by the user; only they can cancel it with /schedule cancel");
     state.schedules = state.schedules.filter((item) => item.id !== id);
     // Draft values do not outlive the commit.
     return schedule && { ...schedule };

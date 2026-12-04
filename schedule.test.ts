@@ -75,6 +75,23 @@ test("putting back a taken schedule restores a one-shot but not a cancelled repe
   }
 });
 
+test("a model may cancel only a schedule it created", async () => {
+  const registry = createRegistry();
+  registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+  const { MemoryStorage } = await import("@earendil-works/pi-durable");
+  const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, C);
+  try {
+    const user = await addSchedule(harness, "mine", Date.now() + 3_600_000);
+    const model = await addSchedule(harness, "its own", Date.now() + 3_600_000, undefined, "model");
+    await assert.rejects(removeSchedule(harness, user, "model"), /set by the user/);
+    assert.equal((await removeSchedule(harness, model, "model"))?.id, model);
+    assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules.map((item) => item.id), [user]);
+    assert.equal((await removeSchedule(harness, user))?.id, user);
+  } finally {
+    await harness.close(C);
+  }
+});
+
 test("a reload reuses the open store and lock; quitting releases the lock", async () => {
   const { default: extension } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "schedule-ext-"));

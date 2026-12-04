@@ -7,7 +7,8 @@ import { createRegistry, defineExtension, Harness, type Report } from "@earendil
 import { addSchedule, MAX_PROMPT_CHARS, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
 
-type Open = { harness: Harness; release: () => Promise<void> };
+// `reportTo`: where the store's reports go. A reload keeps this record for the next instance, which points it at its own `report`.
+type Open = { harness: Harness; release: () => Promise<void>; reportTo: (error: unknown) => void };
 const STATUS = "pi-schedule";
 // A reload replaces this module but keeps the process, its lock, and the open harness; the next instance reuses them.
 const OPEN_KEY = Symbol.for("pi-schedule.open");
@@ -24,7 +25,7 @@ const ScheduleSchema = Type.Object({
   action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
   in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (1m to 366d)" })),
   every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (1m to 366d)" })),
-  prompt: Type.Optional(Type.String({ minLength: 1, maxLength: 8000, description: "create: the message that is sent to you when it is due" })),
+  prompt: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
 const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${Number((item.every / 60_000).toFixed(2))}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
@@ -61,13 +62,14 @@ export default function (pi: ExtensionAPI) {
   async function openStore(ctx: ExtensionContext): Promise<Open> {
     const store = await openSessionStore(ctx, "pi-schedule");
     let harness: Harness | undefined;
+    const record = { reportTo: report } as Pick<Open, "reportTo">;
     try {
       const registry = createRegistry();
       registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
-      harness = await Harness.open(store.storage, { models: createModels(), registry, onReport: (r: Report) => report(r.error ?? r.kind) }, C);
+      harness = await Harness.open(store.storage, { models: createModels(), registry, onReport: (r: Report) => record.reportTo(r.error ?? r.kind) }, C);
       harness.resume();
       await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
-      return { harness, release: store.releaseLock };
+      return Object.assign(record, { harness, release: store.releaseLock });
     } catch (error) {
       await (harness ? harness.close(C) : store.storage.close(C)).catch(() => {});
       await store.releaseLock();
@@ -87,6 +89,7 @@ export default function (pi: ExtensionAPI) {
       shared.catch(() => { if (store.get(key) === shared) store.delete(key); });
     }
     const current: Open = await shared;
+    current.reportTo = report;
     retained().delete(key);
     if (gen !== generation) return current;
     try {
@@ -258,7 +261,7 @@ export default function (pi: ExtensionAPI) {
       if (prevOpen && event.reason === "reload") {
         // The store and its lock stay open for the next instance.
         retained().add(prevKey!);
-        const current = await prevOpen.catch(() => undefined);
+        await prevOpen.catch(() => undefined);
         await stop?.().catch(() => {});
         await delivering?.catch(() => {});
         await restore(lost).catch(report);
@@ -272,7 +275,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "schedule",
     label: "Schedule",
-    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one. A due prompt arrives as a message once Pi is idle (at most 20 schedules at once), and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
+    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). A due prompt arrives as a message once Pi is idle (at most 20 schedules at once), and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -285,7 +288,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (params.action === "cancel") {
         if (!params.id) throw new Error("cancel requires id");
-        const removed = await removeSchedule(harness, params.id);
+        const removed = await removeSchedule(harness, params.id, "model");
         if (!removed) throw new Error(`No schedule ${params.id}`);
         return { ...text(`Cancelled ${removed.id}.`), details: { id: removed.id } };
       }
