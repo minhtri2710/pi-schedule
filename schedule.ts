@@ -12,6 +12,10 @@ export const MIN_INTERVAL_MS = 60_000;
 export const MAX_SCHEDULES = 20;
 export const MAX_DELAY_MS = 366 * 24 * 60 * 60 * 1000;
 export const MAX_PROMPT_CHARS = 8000;
+/** The range a duration may have, as the tool and the command name it: derived from the limits, so the text cannot drift from them. */
+export const DURATION_RANGE = `${MIN_INTERVAL_MS / 60_000}m to ${MAX_DELAY_MS / 86_400_000}d`;
+/** What a delivered prompt starts with; the message_start handler finds its own prompt by it. */
+export const scheduledPrefix = (id: string) => `[scheduled ${id}] `;
 const UNITS: Record<string, number> = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 /** `30m`, `2h`, `1d`: milliseconds, or undefined outside one minute to a year. */

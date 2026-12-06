@@ -4,31 +4,29 @@ import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
-import { addSchedule, MAX_PROMPT_CHARS, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer, type Schedule } from "./schedule.ts";
+import { addSchedule, DURATION_RANGE, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, parseDuration, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule } from "./schedule.ts";
+import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
 
 // `reportTo`: where the store's reports go. A reload keeps this record for the next instance, which points it at its own `report`.
 type Open = { harness: Harness; release: () => Promise<void>; reportTo: (error: unknown) => void };
 const STATUS = "pi-schedule";
 // A reload replaces this module but keeps the process, its lock, and the open harness; the next instance reuses them.
-const OPEN_KEY = Symbol.for("pi-schedule.open");
-const CLOSING_KEY = Symbol.for("pi-schedule.closing");
-const opened = () => ((globalThis as Record<symbol, Map<string, Promise<Open>> | undefined>)[OPEN_KEY] ??= new Map());
+const opened = () => processState("pi-schedule.open", () => new Map<string, Promise<Open>>());
 // Stores a reload left open for the next instance: only these are closed when no instance takes them over.
-const RETAINED_KEY = Symbol.for("pi-schedule.retained");
-const retained = () => ((globalThis as Record<symbol, Set<string> | undefined>)[RETAINED_KEY] ??= new Set());
-const closing = () => ((globalThis as Record<symbol, Map<string, Promise<void>> | undefined>)[CLOSING_KEY] ??= new Map());
+const retained = () => processState("pi-schedule.retained", () => new Set<string>());
+const closing = () => processState("pi-schedule.closing", () => new Map<string, Promise<void>>());
 
 const CONFIRM_MS = 15_000;
 const when = (at: number) => new Date(at).toLocaleString();
 const ScheduleSchema = Type.Object({
   action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
-  in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (1m to 366d)" })),
-  every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (1m to 366d)" })),
+  in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
+  every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
-const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${Number((item.every / 60_000).toFixed(2))}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
+const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
 
 /**
  * Durable reminders and repeating prompts for one Pi session. Timers are pi-durable tasks asleep in a SQLite store next
@@ -139,7 +137,7 @@ export default function (pi: ExtensionAPI) {
           unconfirmed = sent;
           // A model-created prompt is not the user's words: it goes in as a custom message, which pi-guards does not take for what the user asked.
           try {
-            const text = `[scheduled ${due.id}] ${due.prompt}`;
+            const text = scheduledPrefix(due.id) + due.prompt;
             if (due.by === "model") pi.sendMessage({ customType: "pi-schedule", content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
             else pi.sendUserMessage(text, { deliverAs: "followUp" });
           }
@@ -230,7 +228,7 @@ export default function (pi: ExtensionAPI) {
     const { message } = event;
     if (!unconfirmed || (message.role !== "user" && message.role !== "custom")) return;
     const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
-    if (text.startsWith(`[scheduled ${unconfirmed.due.id}] `)) detach();
+    if (text.startsWith(scheduledPrefix(unconfirmed.due.id))) detach();
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {
@@ -275,7 +273,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "schedule",
     label: "Schedule",
-    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). A due prompt arrives as a message once Pi is idle (at most 20 schedules at once), and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
+    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -295,7 +293,7 @@ export default function (pi: ExtensionAPI) {
       if ((params.in === undefined) === (params.every === undefined)) throw new Error("create requires exactly one of in or every");
       if (!params.prompt?.trim()) throw new Error("create requires prompt");
       const duration = (params.in ?? params.every)!, ms = parseDuration(duration);
-      if (!ms) throw new Error(`${duration} is not a duration from 1m to 366d, such as 30m, 2h or 1d`);
+      if (!ms) throw new Error(`${duration} is not a duration from ${DURATION_RANGE}, such as 30m, 2h or 1d`);
       const firstAt = Date.now() + ms;
       const id = await addSchedule(harness, params.prompt.trim(), firstAt, params.every === undefined ? undefined : ms, "model");
       return { ...text(`Scheduled ${id} ${params.every === undefined ? "in" : "every"} ${duration}; first at ${when(firstAt)}.`), details: { id, firstAt } };
@@ -309,7 +307,7 @@ export default function (pi: ExtensionAPI) {
       // The prompt keeps its own spacing and newlines: it is the text that gets sent.
       const prompt = args.trim().replace(/^\S+\s+\S+\s*/, "");
       const ms = parseDuration(amount);
-      const usage = "Usage: /schedule in|every <1m..366d, e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>";
+      const usage = "Usage: /schedule in|every <" + DURATION_RANGE + ", e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>";
       if (verb !== "list" && verb !== "cancel" && ((verb !== "in" && verb !== "every") || !ms || !prompt)) return ctx.ui.notify(usage, "warning");
       if (verb === "list" && (amount || rest.length)) return ctx.ui.notify(usage, "warning");
       if (verb === "cancel" && (!amount || rest.length)) return ctx.ui.notify(usage, "warning");
