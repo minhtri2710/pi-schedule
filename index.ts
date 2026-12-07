@@ -301,6 +301,11 @@ export default function (pi: ExtensionAPI) {
   });
   pi.registerCommand("schedule", {
     description: "Durable reminders: in <30m|2h|1d> <prompt>, every <dur> <prompt>, list, cancel <id>",
+    getArgumentCompletions: (prefix) => {
+      const values = ["list", "in", "every", "cancel"];
+      const hits = values.filter((value) => value.startsWith(prefix));
+      return hits.length ? [...hits, ...values.filter((value) => !value.startsWith(prefix))].map((value) => ({ value, label: value })) : null;
+    },
     handler: async (args, ctx) => {
       ctxRef = ctx;
       const [verb = "list", amount = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
