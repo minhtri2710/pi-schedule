@@ -153,6 +153,13 @@ export default function (pi: ExtensionAPI) {
   const detach = () => { const lost = unconfirmed; unconfirmed = undefined; if (lost) clearTimeout(lost.timer); return lost; };
   const restore = async (lost: { harness: Harness; due: Schedule } | undefined) => { if (lost) await restoreDue(lost.harness, lost.due); };
   const putBack = () => restore(detach());
+  // A one-shot that was taken and not yet confirmed is in no list: cancelling it must also stop its being put back.
+  const cancelSchedule = async (harness: Harness, id: string, by?: "model") => {
+    const inFlight = unconfirmed?.due.id === id ? unconfirmed : undefined;
+    const removed = await removeSchedule(harness, id, by, inFlight?.due);
+    if (inFlight && unconfirmed === inFlight) detach();
+    return removed;
+  };
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
 
@@ -286,7 +293,7 @@ export default function (pi: ExtensionAPI) {
       }
       if (params.action === "cancel") {
         if (!params.id) throw new Error("cancel requires id");
-        const removed = await removeSchedule(harness, params.id, "model");
+        const removed = await cancelSchedule(harness, params.id, "model");
         if (!removed) throw new Error(`No schedule ${params.id}`);
         return { ...text(`Cancelled ${removed.id}.`), details: { id: removed.id } };
       }
@@ -323,7 +330,7 @@ export default function (pi: ExtensionAPI) {
         return ctx.ui.notify(schedules.length ? schedules.map(describe).join("\n") : "No schedules.", "info");
       }
       if (verb === "cancel") {
-        const removed = await removeSchedule(harness, amount);
+        const removed = await cancelSchedule(harness, amount);
         return ctx.ui.notify(removed ? `Cancelled ${removed.id}.` : `No schedule ${amount}.`, removed ? "info" : "warning");
       }
       const firstAt = Date.now() + ms!;

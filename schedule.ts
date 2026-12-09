@@ -73,11 +73,15 @@ export async function addSchedule(harness: Harness, prompt: string, firstAt: num
   return id;
 }
 
-/** `by: "model"`: only a schedule the model created may go, so the model cannot cancel what the user set; refused otherwise. */
-export async function removeSchedule(harness: Harness, id: string, by?: "model") {
+/**
+ * `by: "model"`: only a schedule the model created may go, so the model cannot cancel what the user set; refused otherwise.
+ * `inFlight`: the copy of a one-shot `takeDue` took whose prompt is not confirmed yet. It is no longer in the list, so it is
+ * found, and judged by `by`, through this; the caller drops it so that `restoreDue` cannot bring it back.
+ */
+export async function removeSchedule(harness: Harness, id: string, by?: "model", inFlight?: Schedule) {
   const removed = await harness.commit(async (tx) => {
     const state = await tx.doc(Schedules);
-    const schedule = state.schedules.find((item) => item.id === id);
+    const schedule = state.schedules.find((item) => item.id === id) ?? (inFlight?.id === id ? inFlight : undefined);
     if (schedule && by && schedule.by !== by) throw new Error("Schedule " + id + " was set by the user; only they can cancel it with /schedule cancel");
     state.schedules = state.schedules.filter((item) => item.id !== id);
     // Draft values do not outlive the commit.

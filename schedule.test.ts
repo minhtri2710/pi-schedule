@@ -505,6 +505,53 @@ test("a schedule that falls due while Pi is still settling a run is sent once, a
   }
 });
 
+test("a one-shot taken and not yet confirmed can be cancelled, and is not put back afterwards", async () => {
+  const { env, custom, notes, load } = harnessFor("");
+  const ext = await load();
+  try {
+    env.idle = false;
+    await ext.tool({ action: "create", in: "1h", prompt: "model one-shot" });
+    const open = await shared();
+    const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due]);
+    const id = (await open.harness.snapshot(Schedules, C))!.schedules[0].id as string;
+    env.idle = true;
+    await markDue(open.harness);
+    ext.emit("agent_settled");
+    await until(() => custom.length > 0);
+    assert.deepEqual(await left(), [], "taken: out of the list, awaiting confirmation");
+    // The command and the tool both reach it; the user's /schedule cancel is the one that may drop a model-made schedule.
+    await ext.run(`cancel ${id}`);
+    assert.deepEqual(notes.at(-1), `Cancelled ${id}.`);
+    // No message started and the agent settles: the unconfirmed prompt would be put back, were it still held.
+    env.idle = false;
+    await ext.emit("agent_settled");
+    assert.deepEqual(await left(), [], "cancelled: not restored");
+    await ext.run(`cancel ${id}`);
+    assert.match(String(notes.at(-1)), /No schedule/);
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("the model cannot cancel a user's one-shot that is awaiting confirmation", async () => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  try {
+    env.idle = false;
+    await ext.run("in 1h user reminder");
+    const open = await shared();
+    const id = (await open.harness.snapshot(Schedules, C))!.schedules[0].id as string;
+    env.idle = true;
+    await markDue(open.harness);
+    ext.emit("agent_settled");
+    await until(() => sent.length > 0);
+    assert.equal(sent.length, 1);
+    await assert.rejects(ext.tool({ action: "cancel", id }), /set by the user/);
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
 test("a prompt Pi never starts is put back after the wait and pauses sending, instead of freezing every schedule", async (t) => {
   const { env, custom, statuses, load } = harnessFor("");
   const ext = await load();
