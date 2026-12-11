@@ -153,14 +153,38 @@ export default function (pi: ExtensionAPI) {
   }
   // Detaches the unconfirmed prompt at once, so a session switch cannot hand it to the next session's delivery.
   const detach = () => { const lost = unconfirmed; unconfirmed = undefined; if (lost) clearTimeout(lost.timer); return lost; };
-  const restore = async (lost: { harness: Harness; due: Schedule } | undefined) => { if (lost) await restoreDue(lost.harness, lost.due); };
+  // Put-backs and cancels in flight, by schedule id. A put-back waits for a cancel of its schedule that started first and
+  // skips the restore if the cancel removed it; a cancel waits for a put-back that started first, then removes what it restored.
+  // A close waits for every put-back of its harness, so a detached one-shot is written back before the store closes.
+  const restoring = new Set<{ harness: Harness; id: string; done: Promise<void> }>();
+  const cancelling = new Map<string, Promise<Schedule | undefined>>();
+  const restore = (lost: { harness: Harness; due: Schedule } | undefined): Promise<void> => {
+    if (!lost) return Promise.resolve();
+    const cancel = cancelling.get(lost.due.id);
+    const entry = { harness: lost.harness, id: lost.due.id, done: Promise.resolve() };
+    entry.done = (async () => {
+      if (cancel && await cancel.catch(() => undefined)) return;
+      await restoreDue(lost.harness, lost.due);
+    })().finally(() => { restoring.delete(entry); });
+    restoring.add(entry);
+    return entry.done;
+  };
+  const restored = (harness: Harness, id?: string) => Promise.allSettled([...restoring].filter((item) => item.harness === harness && (id === undefined || item.id === id)).map((item) => item.done));
   const putBack = () => restore(detach());
   // A one-shot that was taken and not yet confirmed is in no list: cancelling it must also stop its being put back.
-  const cancelSchedule = async (harness: Harness, id: string, by?: "model") => {
-    const inFlight = unconfirmed?.due.id === id ? unconfirmed : undefined;
-    const removed = await removeSchedule(harness, id, by, inFlight?.due);
-    if (inFlight && unconfirmed === inFlight) detach();
-    return removed;
+  const cancelSchedule = (harness: Harness, id: string, by?: "model") => {
+    const pending = restored(harness, id);
+    // Taken now: a put-back that detaches it meanwhile waits for this cancel instead of restoring it.
+    const inFlight = unconfirmed?.harness === harness && unconfirmed.due.id === id ? unconfirmed : undefined;
+    const run = (async () => {
+      await pending;
+      const removed = await removeSchedule(harness, id, by, inFlight?.due);
+      if (inFlight && unconfirmed === inFlight) detach();
+      return removed;
+    })();
+    const tracked: Promise<Schedule | undefined> = run.finally(() => { if (cancelling.get(id) === tracked) cancelling.delete(id); });
+    cancelling.set(id, tracked);
+    return tracked;
   };
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
   const kick = () => { deliver().catch(report); };
@@ -172,6 +196,7 @@ export default function (pi: ExtensionAPI) {
       await prevDelivering()?.catch(() => {});
       await restore(lost).catch(report);
       if (!current) return;
+      await restored(current.harness);
       const store = opened();
       if (await store.get(prevKey)?.catch(() => undefined) === current) store.delete(prevKey);
       try { await current.harness.close(C); } finally { await current.release(); }
@@ -274,10 +299,11 @@ export default function (pi: ExtensionAPI) {
         const token = {};
         retained().set(prevKey!, token);
         setTimeout(closeStray, RELOAD_GRACE_MS, prevKey!, token).unref?.();
-        await prevOpen.catch(() => undefined);
+        const current = await prevOpen.catch(() => undefined);
         await stop?.().catch(() => {});
         await delivering?.catch(() => {});
         await restore(lost).catch(report);
+        if (current) await restored(current.harness);
       } else if (prevOpen) await closeSession(prevOpen, prevKey!, stop, () => delivering, lost);
       if (event.reason !== "reload") closeStrays();
     } finally {

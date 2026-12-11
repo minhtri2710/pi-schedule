@@ -785,3 +785,65 @@ test("review fixes: duration rounding, prompt char limit, extra args check, and 
     await ext.emit("session_shutdown", { reason: "quit" });
   }
 });
+
+/** A model-created one-shot taken and sent, its prompt unconfirmed; `hold` makes every later write to its store wait for `release`. */
+async function unconfirmedOneShot(dir: string) {
+  const h = harnessFor(dir);
+  const ext = await h.load();
+  h.env.idle = false;
+  await ext.tool({ action: "create", in: "1h", prompt: "one-shot" });
+  const open = await shared();
+  const id = (await open.harness.snapshot(Schedules, C))!.schedules[0].id as string;
+  h.env.idle = true;
+  await markDue(open.harness);
+  ext.emit("agent_settled");
+  await until(() => h.custom.length > 0);
+  const commit = open.harness.commit.bind(open.harness);
+  let held = 0, release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const hold = () => { open.harness.commit = async (...args: any[]) => { held++; await gate; return commit(...(args as [any, any])); }; };
+  const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => item.id as string);
+  return { ...h, ext, open, id, hold, release: () => { open.harness.commit = commit; release(); }, held: () => held, left };
+}
+
+test("a quit waits for a put-back already writing before it closes the store, so the one-shot survives", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-putback-close-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { ext, open, id, hold, release, held, env, ctx, notes } = await unconfirmedOneShot(dir);
+  const order: string[] = [];
+  const close = open.harness.close.bind(open.harness);
+  open.harness.close = async (...args: any[]) => { order.push("close"); return close(...(args as [any, any])); };
+  hold();
+  // No message started: the settle puts the prompt back, and that write is held.
+  env.idle = false;
+  const settling = ext.emit("agent_settled") as Promise<void>;
+  await until(() => held() > 0);
+  const quitting = ext.emit("session_shutdown", { reason: "quit" }) as Promise<void>;
+  for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(order, [], "the store stays open while the put-back writes");
+  release();
+  await Promise.all([settling, quitting]);
+  assert.deepEqual(order, ["close"]);
+  // The session opened again finds the one-shot due.
+  ext.emit("session_start", {}, ctx);
+  await ext.run("list");
+  assert.match(notes.at(-1)!, new RegExp(`^${id} · once .* · due`));
+  await ext.emit("session_shutdown", { reason: "quit" });
+});
+
+test("a cancel that started before a put-back of the same one-shot is not undone by it", async (t) => {
+  const { ext, id, hold, release, held, env, notes, left } = await unconfirmedOneShot("");
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  hold();
+  // The cancel's write is held; a run settles meanwhile with the prompt still unconfirmed, which puts it back.
+  const cancelling = ext.run(`cancel ${id}`);
+  await until(() => held() > 0);
+  env.idle = false;
+  const settling = ext.emit("agent_settled") as Promise<void>;
+  for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  release();
+  await Promise.all([cancelling, settling]);
+  assert.equal(notes.at(-1), `Cancelled ${id}.`);
+  assert.deepEqual(await left(), [], "the cancelled one-shot was not put back");
+});
+
