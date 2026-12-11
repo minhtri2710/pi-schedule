@@ -4,7 +4,7 @@ import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
-import { addSchedule, DURATION_RANGE, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, parseDuration, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule } from "./schedule.ts";
+import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
 
@@ -25,10 +25,56 @@ const ScheduleSchema = Type.Object({
   action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
   in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
   every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
+  cron: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at the times of a five-field cron expression (minute hour day-of-month month day-of-week; *, */n, a-b, lists), e.g. 0 9 * * 1-5; may start with CRON_TZ=<IANA zone>" })),
+  tz: Type.Optional(Type.String({ description: "create with cron: the IANA time zone its fields are read in, e.g. Europe/Berlin; the host's zone when omitted" })),
+  maxIterations: Type.Optional(Type.Integer({ minimum: 1, description: "create with every or cron: stop after this many deliveries" })),
+  cancelOn: Type.Optional(Type.Literal("any", { description: "create with in: cancel the reminder when any message from the user arrives before it is due" })),
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
-const describe = (item: Schedule) => `${item.id} · ${item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once"} · next ${when(item.nextAt)} · fired ${item.fires}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
+const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
+const describe = (item: Schedule) => `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}` : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
+const COMMAND_USAGE = "Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt> · /schedule list · /schedule cancel <id> (durations " + DURATION_RANGE + ", e.g. 30m, 2h, 1d)";
+
+/**
+ * Reads /schedule's arguments. The prompt is what follows the verb, its timing and its options, with its own spacing and
+ * newlines: it is the text that gets sent. Undefined when the arguments do not have the usage's shape.
+ */
+function parseCommand(args: string): { verb: "list" } | { verb: "cancel"; id: string } | { verb: "in" | "every" | "cron"; request: ScheduleRequest; prompt: string; timing: string } | undefined {
+  let rest = args.trim();
+  const word = () => {
+    const match = /^(\S+)(?:\s+|$)/.exec(rest);
+    if (match) rest = rest.slice(match[0].length);
+    return match?.[1];
+  };
+  const verb = word() ?? "list";
+  if (verb === "list") return rest ? undefined : { verb };
+  if (verb === "cancel") { const id = word(); return id && !rest ? { verb, id } : undefined; }
+  if (verb !== "in" && verb !== "every" && verb !== "cron") return undefined;
+  const request: ScheduleRequest = {};
+  let timing: string;
+  if (verb === "cron") {
+    const fields: string[] = [];
+    if (/^CRON_TZ=/.test(rest)) fields.push(word()!);
+    for (let i = 0; i < 5; i++) { const field = word(); if (!field) return undefined; fields.push(field); }
+    timing = request.cron = fields.join(" ");
+  } else {
+    const amount = word();
+    if (!amount) return undefined;
+    timing = request[verb] = amount;
+  }
+  for (;;) {
+    const flag = /^--(tz|max|cancel-on)(?:\s+|$)/.exec(rest)?.[1];
+    if (!flag) break;
+    word();
+    const value = word();
+    if (!value) return undefined;
+    if (flag === "tz") request.tz = value;
+    else if (flag === "max") { if (!/^\d+$/.test(value)) return undefined; request.maxIterations = Number(value); }
+    else { if (value !== "any") return undefined; request.cancelOn = value; }
+  }
+  return rest ? { verb, request, prompt: rest, timing } : undefined;
+}
 
 /**
  * Durable reminders and repeating prompts for one Pi session. Timers are pi-durable tasks asleep in a SQLite store next
@@ -139,7 +185,7 @@ export default function (pi: ExtensionAPI) {
           unconfirmed = sent;
           // A model-created prompt is not the user's words: it goes in as a custom message, which pi-guards does not take for what the user asked.
           try {
-            const text = scheduledPrefix(due.id) + due.prompt;
+            const text = scheduledPrefix(due) + due.prompt;
             if (due.by === "model") pi.sendMessage({ customType: "pi-schedule", content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
             else pi.sendUserMessage(text, { deliverAs: "followUp" });
           }
@@ -262,13 +308,22 @@ export default function (pi: ExtensionAPI) {
     const gen = generation;
     void opening.then(() => gen === generation ? deliver() : undefined).catch((error) => { if (gen === generation) ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)); });
   });
+  // A one-shot set to be cancelled by any message goes when the user writes before it is due; prompts schedules deliver do not count.
+  const cancelOnMessage = async (gen: number) => {
+    const current = await open?.catch(() => undefined);
+    if (!current || gen !== generation) return;
+    const schedules = (await current.harness.snapshot(Schedules, C))?.schedules ?? [];
+    for (const item of schedules) if (item.cancelOn === "any" && gen === generation) await cancelSchedule(current.harness, item.id);
+  };
   pi.on("message_start", (event) => {
     const { message } = event;
-    if (!unconfirmed || (message.role !== "user" && message.role !== "custom")) return;
+    if (message.role !== "user" && message.role !== "custom") return;
     const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
+    if (message.role === "user" && open && !isScheduledText(text)) cancelOnMessage(generation).catch(report);
+    if (!unconfirmed) return;
     // A model-created prompt goes out as pi-schedule's custom message, a user's as a user message: only that message confirms it.
     if (unconfirmed.due.by === "model" ? message.role !== "custom" || message.customType !== "pi-schedule" : message.role !== "user") return;
-    if (text.startsWith(scheduledPrefix(unconfirmed.due.id))) detach();
+    if (text.startsWith(scheduledPrefix(unconfirmed.due))) detach();
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {
@@ -316,7 +371,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({
     name: "schedule",
     label: "Schedule",
-    description: "Durable reminders for this session: create one that sends you a prompt once (in) or repeatedly (every) when it is due, list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every sparingly and cancel it when it is no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
+    description: "Durable reminders for this session: create one that sends you a prompt once (in), repeatedly at an interval (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -333,45 +388,43 @@ export default function (pi: ExtensionAPI) {
         if (!removed) throw new Error(`No schedule ${params.id}`);
         return { ...text(`Cancelled ${removed.id}.`), details: { id: removed.id } };
       }
-      if ((params.in === undefined) === (params.every === undefined)) throw new Error("create requires exactly one of in or every");
+      const { firstAt, ...timing } = planSchedule(params, Date.now());
       if (!params.prompt?.trim()) throw new Error("create requires prompt");
-      const duration = (params.in ?? params.every)!, ms = parseDuration(duration);
-      if (!ms) throw new Error(`${duration} is not a duration from ${DURATION_RANGE}, such as 30m, 2h or 1d`);
-      const firstAt = Date.now() + ms;
-      const id = await addSchedule(harness, params.prompt.trim(), firstAt, params.every === undefined ? undefined : ms, "model");
-      return { ...text(`Scheduled ${id} ${params.every === undefined ? "in" : "every"} ${duration}; first at ${when(firstAt)}.`), details: { id, firstAt } };
+      const id = await addSchedule(harness, params.prompt.trim(), firstAt, { ...timing, by: "model" });
+      const how = timing.cron ? `cron ${timing.cron} (${timing.tz})` : params.every !== undefined ? `every ${params.every}` : `in ${params.in}`;
+      return { ...text(`Scheduled ${id} ${how}${timing.maxIterations ? ` for ${timing.maxIterations} deliveries` : ""}; first at ${when(firstAt)}.`), details: { id, firstAt } };
     },
   });
   pi.registerCommand("schedule", {
-    description: "Durable reminders: in <30m|2h|1d> <prompt>, every <dur> <prompt>, list, cancel <id>",
+    description: "Durable reminders: in <30m|2h|1d> <prompt>, every <dur> <prompt>, cron <5 fields> <prompt>, list, cancel <id>",
     getArgumentCompletions: (prefix) => {
-      const values = ["list", "in", "every", "cancel"];
+      const values = ["list", "in", "every", "cron", "cancel"];
       const hits = values.filter((value) => value.startsWith(prefix));
       return hits.length ? [...hits, ...values.filter((value) => !value.startsWith(prefix))].map((value) => ({ value, label: value })) : null;
     },
     handler: async (args, ctx) => {
       ctxRef = ctx;
-      const [verb = "list", amount = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-      // The prompt keeps its own spacing and newlines: it is the text that gets sent.
-      const prompt = args.trim().replace(/^\S+\s+\S+\s*/, "");
-      const ms = parseDuration(amount);
-      const usage = "Usage: /schedule in|every <" + DURATION_RANGE + ", e.g. 30m, 2h, 1d> <prompt> · /schedule list · /schedule cancel <id>";
-      if (verb !== "list" && verb !== "cancel" && ((verb !== "in" && verb !== "every") || !ms || !prompt)) return ctx.ui.notify(usage, "warning");
-      if (verb === "list" && (amount || rest.length)) return ctx.ui.notify(usage, "warning");
-      if (verb === "cancel" && (!amount || rest.length)) return ctx.ui.notify(usage, "warning");
-      if (prompt.length > MAX_PROMPT_CHARS) return ctx.ui.notify(`Schedule prompt exceeds ${MAX_PROMPT_CHARS} characters.`, "warning");
+      const command = parseCommand(args);
+      if (!command) return ctx.ui.notify(COMMAND_USAGE, "warning");
+      let planned: ReturnType<typeof planSchedule> | undefined;
+      if (command.verb !== "list" && command.verb !== "cancel") {
+        if (command.prompt.length > MAX_PROMPT_CHARS) return ctx.ui.notify(`Schedule prompt exceeds ${MAX_PROMPT_CHARS} characters.`, "warning");
+        try { planned = planSchedule(command.request, Date.now()); }
+        catch (error) { return ctx.ui.notify(`${error instanceof Error ? error.message : String(error)}. ${COMMAND_USAGE}`, "warning"); }
+      }
       const { harness } = await ensure(ctx);
-      if (verb === "list") {
+      if (command.verb === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
         return ctx.ui.notify(schedules.length ? schedules.map(describe).join("\n") : "No schedules.", "info");
       }
-      if (verb === "cancel") {
-        const removed = await cancelSchedule(harness, amount);
-        return ctx.ui.notify(removed ? `Cancelled ${removed.id}.` : `No schedule ${amount}.`, removed ? "info" : "warning");
+      if (command.verb === "cancel") {
+        const removed = await cancelSchedule(harness, command.id);
+        return ctx.ui.notify(removed ? `Cancelled ${removed.id}.` : `No schedule ${command.id}.`, removed ? "info" : "warning");
       }
-      const firstAt = Date.now() + ms!;
-      const id = await addSchedule(harness, prompt, firstAt, verb === "every" ? ms! : undefined);
-      ctx.ui.notify(`Scheduled ${id} ${verb} ${amount}; first at ${when(firstAt)}.`, "info");
+      const { firstAt, ...timing } = planned!;
+      const id = await addSchedule(harness, command.prompt, firstAt, timing);
+      const how = timing.cron ? `cron ${timing.cron} (${timing.tz})` : `${command.verb} ${command.timing}`;
+      ctx.ui.notify(`Scheduled ${id} ${how}${timing.maxIterations ? ` for ${timing.maxIterations} deliveries` : ""}; first at ${when(firstAt)}.`, "info");
     },
   });
 }

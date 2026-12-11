@@ -5,9 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, Harness, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { addSchedule, MAX_SCHEDULES, parseDuration, removeSchedule, restoreDue, Schedules, takeDue, Timer } from "./schedule.ts";
+import { addSchedule, isScheduledText, MAX_SCHEDULES, parseDuration, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule } from "./schedule.ts";
 
 test("durations accept one minute to a year and reject the rest", () => {
   assert.equal(parseDuration("30m"), 1_800_000);
@@ -32,7 +32,7 @@ test("timers survive a restart, a missed slot fires once, and a cancelled timer 
   try {
     let harness = await open();
     const once = await addSchedule(harness, "standup", now + 60_000);
-    const hourly = await addSchedule(harness, "check CI", now + 3_600_000, 3_600_000);
+    const hourly = await addSchedule(harness, "check CI", now + 3_600_000, { every: 3_600_000 });
     const cancelled = await addSchedule(harness, "never", now + 60_000);
     await removeSchedule(harness, cancelled);
     await settle();
@@ -62,7 +62,7 @@ test("putting back a taken schedule restores a one-shot but not a cancelled repe
   const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, C);
   try {
     const once = await addSchedule(harness, "once", Date.now() + 3_600_000);
-    const hourly = await addSchedule(harness, "hourly", Date.now() + 3_600_000, 3_600_000);
+    const hourly = await addSchedule(harness, "hourly", Date.now() + 3_600_000, { every: 3_600_000 });
     await harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
     const first = (await takeDue(harness))!, second = (await takeDue(harness))!;
     await removeSchedule(harness, hourly);
@@ -81,7 +81,7 @@ test("a model may cancel only a schedule it created", async () => {
   const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, C);
   try {
     const user = await addSchedule(harness, "mine", Date.now() + 3_600_000);
-    const model = await addSchedule(harness, "its own", Date.now() + 3_600_000, undefined, "model");
+    const model = await addSchedule(harness, "its own", Date.now() + 3_600_000, { by: "model" });
     await assert.rejects(removeSchedule(harness, user, "model"), /set by the user/);
     assert.equal((await removeSchedule(harness, model, "model"))?.id, model);
     assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules.map((item) => item.id), [user]);
@@ -168,9 +168,9 @@ test("the schedule tool creates, lists and cancels schedules, refuses bad input,
     const listed = (await ext.tool({ action: "list" })).content[0].text;
     assert.match(listed, /once/);
     assert.match(listed, /every 120m/);
-    // Exactly one of in and every, a duration inside one minute to a year, and a prompt: the command's limits.
-    await assert.rejects(ext.tool({ action: "create", prompt: "x" }), /exactly one of in or every/);
-    await assert.rejects(ext.tool({ action: "create", in: "1m", every: "1m", prompt: "x" }), /exactly one of in or every/);
+    // Exactly one of in, every and cron, a duration inside one minute to a year, and a prompt: the command's limits.
+    await assert.rejects(ext.tool({ action: "create", prompt: "x" }), /exactly one of in, every or cron/);
+    await assert.rejects(ext.tool({ action: "create", in: "1m", every: "1m", prompt: "x" }), /exactly one of in, every or cron/);
     await assert.rejects(ext.tool({ action: "create", in: "30s", prompt: "x" }), /not a duration/);
     await assert.rejects(ext.tool({ action: "create", in: "30m", prompt: "  " }), /requires prompt/);
     await assert.rejects(ext.tool({ action: "cancel" }), /requires id/);
@@ -585,8 +585,8 @@ test("the order of delivery is the order in which schedules fell due, not their 
   const harness = await Harness.open(await openNodeSqliteStorage(join(dir, "s.sqlite")), { models: createModels(), registry, now: () => now }, C);
   harness.resume();
   try {
-    const daily = await addSchedule(harness, "daily", now + 60_000, 86_400_000);
-    const minutely = await addSchedule(harness, "minutely", now + 120_000, 60_000);
+    const daily = await addSchedule(harness, "daily", now + 60_000, { every: 86_400_000 });
+    const minutely = await addSchedule(harness, "minutely", now + 120_000, { every: 60_000 });
     now += 3 * 60_000;
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.deepEqual([(await takeDue(harness))?.id, (await takeDue(harness))?.id], [daily, minutely]);
@@ -857,5 +857,156 @@ test("a model-created prompt is confirmed only by pi-schedule's own custom messa
   env.idle = false;
   await ext.emit("agent_settled");
   assert.deepEqual(await left(), [id], "not confirmed: put back");
+});
+
+
+/**
+ * A file store whose clock the test sets. A sleeping timer waits on a real timer, so `later` moves the clock while the
+ * store is closed and opens it again, as a restart does; the timer then wakes at once.
+ */
+async function clocked(dir: string, start: number) {
+  const clock = { now: start };
+  const open = async () => {
+    const registry = createRegistry();
+    registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+    const harness = await Harness.open(await openNodeSqliteStorage(join(dir, "s.sqlite")), { models: createModels(), registry, now: () => clock.now }, C);
+    harness.resume();
+    return harness;
+  };
+  const store = { clock, harness: await open(), later: async (ms: number) => {
+    await store.harness.close(C);
+    clock.now += ms;
+    store.harness = await open();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } };
+  return store;
+}
+
+test("a cron schedule fires at its next matching time and skips the slots missed while closed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-cron-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await clocked(dir, Date.parse("2026-12-11T08:30:00Z"));
+  t.after(() => store.harness.close(C));
+  const { firstAt, ...timing } = planSchedule({ cron: "CRON_TZ=Asia/Tokyo 0 18 * * *" }, store.clock.now);
+  assert.equal(new Date(firstAt).toISOString(), "2026-12-11T09:00:00.000Z");
+  const id = await addSchedule(store.harness, "evening", firstAt, timing);
+  // Three days of slots pass while closed: one delivery, and the next slot is the one after now.
+  await store.later(Date.parse("2026-12-14T09:30:00Z") - store.clock.now);
+  const harness = store.harness;
+  const taken = await takeDue(harness);
+  assert.deepEqual([taken?.id, taken?.fires, taken?.cron, taken?.tz], [id, 1, "0 18 * * *", "Asia/Tokyo"]);
+  assert.equal(await takeDue(harness), undefined);
+  assert.equal(new Date((await harness.snapshot(Schedules, C))!.schedules[0].nextAt).toISOString(), "2026-12-15T09:00:00.000Z");
+});
+
+test("a capped schedule delivers maxIterations times, numbered N/M, and then ends with its timer", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-cap-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await clocked(dir, 1_000_000);
+  t.after(() => store.harness.close(C));
+  const { firstAt, ...timing } = planSchedule({ every: "1m", maxIterations: 2 }, store.clock.now);
+  const id = await addSchedule(store.harness, "twice", firstAt, timing);
+  const taskId = (await store.harness.snapshot(Schedules, C))!.schedules[0].taskId;
+  const prefixes: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    await store.later(60_000);
+    const harness = store.harness;
+    const taken = await takeDue(harness);
+    if (!taken) continue;
+    prefixes.push(scheduledPrefix(taken));
+    // A put-back of the first delivery does not use up an iteration.
+    if (i === 0) { await restoreDue(harness, taken); prefixes.pop(); assert.equal((await takeDue(harness))?.fires, 1); prefixes.push(scheduledPrefix(taken)); }
+  }
+  assert.deepEqual(prefixes, [`[scheduled ${id} 1/2] `, `[scheduled ${id} 2/2] `]);
+  assert.ok(prefixes.every(isScheduledText));
+  assert.deepEqual((await store.harness.snapshot(Schedules, C))!.schedules, [], "the last delivery took it off the list");
+  assert.equal((await store.harness.getTask(taskId as TaskId, C))?.state.status, "terminal", "its timer stopped instead of sleeping on");
+});
+
+test("the last capped delivery, put back, comes back once and the schedule still ends", async () => {
+  const { MemoryStorage } = await import("@earendil-works/pi-durable");
+  const registry = createRegistry();
+  registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+  const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, C);
+  try {
+    const id = await addSchedule(harness, "once more", Date.now() + 3_600_000, { cron: "0 9 * * *", tz: "UTC", maxIterations: 1 });
+    await markDue(harness);
+    const last = (await takeDue(harness))!;
+    assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules, []);
+    await restoreDue(harness, last);
+    assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules.map((item) => [item.id, item.due, item.fires]), [[id, true, 0]]);
+    assert.equal((await takeDue(harness))?.fires, 1);
+    assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules, []);
+  } finally {
+    await harness.close(C);
+  }
+});
+
+test("create requests are checked: one timing, tz only with cron, a cap only on a repeat, cancelOn only on a one-shot", () => {
+  const now = Date.parse("2026-12-11T00:00:00Z");
+  assert.throws(() => planSchedule({ in: "1h", cron: "0 9 * * *" }, now), /exactly one of in, every or cron/);
+  assert.throws(() => planSchedule({ every: "1h", tz: "UTC" }, now), /tz applies only to cron/);
+  assert.throws(() => planSchedule({ in: "1h", maxIterations: 3 }, now), /maxIterations applies only to every or cron/);
+  for (const bad of [0, 1.5, -1]) assert.throws(() => planSchedule({ every: "1h", maxIterations: bad }, now), /at least 1/, String(bad));
+  assert.throws(() => planSchedule({ every: "1h", cancelOn: "any" }, now), /cancelOn applies only to in/);
+  assert.throws(() => planSchedule({ cron: "0 0 30 2 *" }, now), /matches no date/);
+  assert.throws(() => planSchedule({ cron: "0 9 * * *", tz: "Atlantis/Deep" }, now), /not an IANA time zone/);
+  assert.deepEqual(planSchedule({ cron: "0 9 * * *", tz: "UTC", maxIterations: 3 }, now), { firstAt: Date.parse("2026-12-11T09:00:00Z"), cron: "0 9 * * *", tz: "UTC", maxIterations: 3 });
+  assert.deepEqual(planSchedule({ in: "30m", cancelOn: "any" }, now), { firstAt: now + 1_800_000, cancelOn: "any" });
+});
+
+test("/schedule and the tool create cron and capped schedules, and list how each repeats and ends", async () => {
+  const { notes, load } = harnessFor("");
+  const ext = await load();
+  try {
+    await ext.run("cron CRON_TZ=Europe/Berlin 0 9 * * 1-5 --max 3 standup\nnotes");
+    assert.match(notes.at(-1)!, /^Scheduled \w+ cron 0 9 \* \* 1-5 \(Europe\/Berlin\) for 3 deliveries; first at /);
+    await ext.run("every 2h --max 4 poll");
+    await ext.run("in 30m --cancel-on any nudge");
+    await ext.tool({ action: "create", cron: "*/30 * * * *", tz: "UTC", maxIterations: 2, prompt: "tick" });
+    const listed = (await ext.tool({ action: "list" })).content[0].text;
+    assert.match(listed, /cron 0 9 \* \* 1-5 \(Europe\/Berlin\) · next .* · fired 0\/3\n {2}standup\n?notes/);
+    assert.match(listed, /every 120m · next .* · fired 0\/4\n {2}poll/);
+    assert.match(listed, /once · next .* · fired 0 · cancelled by any message\n {2}nudge/);
+    assert.match(listed, /cron \*\/30 \* \* \* \* \(UTC\) · next .* · fired 0\/2\n {2}tick/);
+    const before = notes.length;
+    for (const bad of ["cron 0 9 * * standup", "cron 0 9 * * * --tz Nowhere/Here x", "every 1h --max 0x x", "in 30m --cancel-on some x", "every 1h --cancel-on any x", "in 1h --max 2 x"]) await ext.run(bad);
+    assert.equal(notes.length - before, 6);
+    assert.match(notes[before]!, /^Usage:/);
+    assert.match(notes[before + 1]!, /not an IANA time zone.*Usage:/);
+    assert.match(notes[before + 2]!, /^Usage:/);
+    assert.match(notes[before + 3]!, /^Usage:/);
+    assert.match(notes[before + 4]!, /cancelOn applies only to in/);
+    assert.match(notes[before + 5]!, /maxIterations applies only to every or cron/);
+    assert.equal((await (await shared()).harness.snapshot(Schedules, C))!.schedules.length, 4, "refused commands stored nothing");
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});
+
+test("a message the user writes cancels pending cancelOn any reminders; scheduled prompts and other schedules do not", async () => {
+  const { env, sent, notes, load } = harnessFor("");
+  const ext = await load();
+  try {
+    env.idle = false;
+    await ext.run("in 30m --cancel-on any are you there?");
+    await ext.run("in 30m plain reminder");
+    const open = await shared();
+    const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: Schedule) => item.prompt);
+    const nudge = (await open.harness.snapshot(Schedules, C))!.schedules[0].id;
+    // A delivered prompt and a custom message are not the user writing.
+    await ext.emit("message_start", { message: { role: "user", content: "[scheduled 0123abcd] other reminder" } });
+    await ext.emit("message_start", { message: { role: "custom", customType: "other", content: "hello" } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(await left(), ["are you there?", "plain reminder"]);
+    await ext.emit("message_start", { message: { role: "user", content: [{ type: "text", text: "back now" }] } });
+    for (let i = 0; i < 50 && (await left()).length > 1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(await left(), ["plain reminder"]);
+    await ext.run("list");
+    assert.doesNotMatch(notes.at(-1)!, new RegExp(nudge));
+    assert.deepEqual(sent, []);
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
 });
 
