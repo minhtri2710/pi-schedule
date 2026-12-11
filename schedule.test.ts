@@ -225,7 +225,7 @@ test("a model-created prompt that starts is confirmed by its custom message, and
     env.idle = false;
     await ext.emit("agent_settled");
     assert.deepEqual(await left(), [["model reminder", true, 0]], "no message started: put back");
-    env.sendMessage = (message) => { custom.push({ ...message, options: {} }); void ext.emit("message_start", { message: { role: "custom", content: message.content } }); };
+    env.sendMessage = (message) => { custom.push({ ...message, options: {} }); void ext.emit("message_start", { message: { role: "custom", customType: message.customType, content: message.content } }); };
     env.idle = true;
     await ext.emit("agent_settled");
     await until(() => custom.length > 1);
@@ -845,5 +845,17 @@ test("a cancel that started before a put-back of the same one-shot is not undone
   await Promise.all([cancelling, settling]);
   assert.equal(notes.at(-1), `Cancelled ${id}.`);
   assert.deepEqual(await left(), [], "the cancelled one-shot was not put back");
+});
+
+test("a model-created prompt is confirmed only by pi-schedule's own custom message", async (t) => {
+  const { ext, id, env, left } = await unconfirmedOneShot("");
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  const content = `[scheduled ${id}] one-shot`;
+  // Same text, wrong sender: another extension's custom message, or a user message.
+  await ext.emit("message_start", { message: { role: "custom", customType: "other", content } });
+  await ext.emit("message_start", { message: { role: "user", content } });
+  env.idle = false;
+  await ext.emit("agent_settled");
+  assert.deepEqual(await left(), [id], "not confirmed: put back");
 });
 

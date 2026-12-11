@@ -266,6 +266,8 @@ export default function (pi: ExtensionAPI) {
     const { message } = event;
     if (!unconfirmed || (message.role !== "user" && message.role !== "custom")) return;
     const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
+    // A model-created prompt goes out as pi-schedule's custom message, a user's as a user message: only that message confirms it.
+    if (unconfirmed.due.by === "model" ? message.role !== "custom" || message.customType !== "pi-schedule" : message.role !== "user") return;
     if (text.startsWith(scheduledPrefix(unconfirmed.due.id))) detach();
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
