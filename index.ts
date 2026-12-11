@@ -13,11 +13,13 @@ type Open = { harness: Harness; release: () => Promise<void>; reportTo: (error: 
 const STATUS = "pi-schedule";
 // A reload replaces this module but keeps the process, its lock, and the open harness; the next instance reuses them.
 const opened = () => processState("pi-schedule.open", () => new Map<string, Promise<Open>>());
-// Stores a reload left open for the next instance: only these are closed when no instance takes them over.
-const retained = () => processState("pi-schedule.retained", () => new Set<string>());
+// Stores a reload left open for the next instance, each with the token of the reload that kept it: only these are closed when no instance takes them over.
+const retained = () => processState("pi-schedule.retained", () => new Map<string, object>());
 const closing = () => processState("pi-schedule.closing", () => new Map<string, Promise<void>>());
 
 const CONFIRM_MS = 15_000;
+/** How long a store a reload left open waits for the next instance: if no instance takes it over by then (the reload disabled pi-schedule), it is closed with its lock. */
+export const RELOAD_GRACE_MS = 5_000;
 const when = (at: number) => new Date(at).toLocaleString();
 const ScheduleSchema = Type.Object({
   action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
@@ -180,14 +182,18 @@ export default function (pi: ExtensionAPI) {
   }
 
   // A reload keeps its store open for the next instance; one that never reopens that session leaves it here, with its lock.
+  // `token`: close the store only while the reload that kept it is still the one keeping it.
+  function closeStray(key: string, token?: object) {
+    if (!retained().has(key) || (token && retained().get(key) !== token)) return;
+    const stray = opened().get(key);
+    if (!stray) { retained().delete(key); return; }
+    if (closing().has(key)) return;
+    retained().delete(key);
+    const done = closeSession(stray, key, undefined, () => undefined, undefined).catch(() => {}).finally(() => { pendingCloses.delete(done); });
+    pendingCloses.add(done);
+  }
   function closeStrays(except?: string) {
-    for (const key of [...retained()]) {
-      const stray = opened().get(key);
-      if (!stray || key === except || closing().has(key)) { if (!stray) retained().delete(key); continue; }
-      retained().delete(key);
-      const done = closeSession(stray, key, undefined, () => undefined, undefined).catch(() => {}).finally(() => { pendingCloses.delete(done); });
-      pendingCloses.add(done);
-    }
+    for (const key of [...retained().keys()]) if (key !== except) closeStray(key);
   }
 
   const closeActive = (ctx: ExtensionContext) => {
@@ -265,7 +271,9 @@ export default function (pi: ExtensionAPI) {
     try {
       if (prevOpen && event.reason === "reload") {
         // The store and its lock stay open for the next instance.
-        retained().add(prevKey!);
+        const token = {};
+        retained().set(prevKey!, token);
+        setTimeout(closeStray, RELOAD_GRACE_MS, prevKey!, token).unref?.();
         await prevOpen.catch(() => undefined);
         await stop?.().catch(() => {});
         await delivering?.catch(() => {});

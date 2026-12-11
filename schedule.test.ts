@@ -636,6 +636,36 @@ test("switching sessions puts the old session's unconfirmed prompt back and deli
 });
 
 
+test("a store a reload left open is closed after the grace when no instance takes it over, and kept when one does", async (t) => {
+  const { RELOAD_GRACE_MS } = await import("./index.ts");
+  const dir = await mkdtemp(join(tmpdir(), "schedule-grace-"));
+  const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
+  const settle = async (check: () => Promise<boolean>) => { for (let i = 0; i < 500 && !(await check()); i++) await new Promise((resolve) => setImmediate(resolve)); };
+  try {
+    const session = harnessFor(dir);
+    const first = await session.load();
+    await first.run("in 30m standup");
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await first.emit("session_shutdown", { reason: "reload" });
+    const next = await session.load();
+    await next.emit("session_start");
+    await next.run("list");
+    assert.match(session.notes.at(-1)!, /standup/);
+    t.mock.timers.tick(RELOAD_GRACE_MS - 1);
+    // The next instance reloads too, before the first reload's grace ends: that timer must not close what this reload keeps.
+    await next.emit("session_shutdown", { reason: "reload" });
+    t.mock.timers.tick(1);
+    await settle(async () => false);
+    assert.equal((await locks()).length, 1, "an earlier reload's timer leaves a store a later reload keeps");
+    t.mock.timers.tick(RELOAD_GRACE_MS - 1);
+    await settle(async () => (await locks()).length === 0);
+    assert.deepEqual(await locks(), [], "no instance followed the reload: the store and its lock are closed");
+  } finally {
+    t.mock.timers.reset();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("a store a reload left open is closed when the next instance opens another session or quits", async () => {
   const dirA = await mkdtemp(join(tmpdir(), "schedule-stray-a-")), dirB = await mkdtemp(join(tmpdir(), "schedule-stray-b-"));
   const locks = async (dir: string) => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
