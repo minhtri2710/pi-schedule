@@ -76,7 +76,7 @@ export function parseCron(text: string, tz?: string): Cron {
     days: new Set(days),
     months: new Set(months),
     weekdays: new Set(weekdays.map((day) => day % 7)),
-    anyDay: !parts[2].startsWith("*") && !parts[4].startsWith("*"),
+    anyDay: parts[2] !== "*" && parts[4] !== "*",
   };
 }
 

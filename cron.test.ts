@@ -55,6 +55,10 @@ test("restricted day of month and day of week match either, as in Vixie cron; a 
   assert.equal(next("0 0 13 * 5", "UTC", "2026-12-11T00:00:00Z"), "2026-12-13T00:00:00.000Z");
   assert.equal(next("0 0 * * 5", "UTC", "2026-12-11T00:00:00Z"), "2026-12-18T00:00:00.000Z");
   assert.equal(next("0 0 13 * *", "UTC", "2026-12-11T00:00:00Z"), "2026-12-13T00:00:00.000Z");
+  // A stepped wildcard restricts its field: "odd days or Mondays" fires on Sunday the 13th, then Monday the 14th.
+  assert.equal(parseCron("0 9 */2 * 1", "UTC").anyDay, true);
+  assert.equal(next("0 9 */2 * 1", "UTC", "2026-12-11T10:00:00Z"), "2026-12-13T09:00:00.000Z");
+  assert.equal(next("0 9 */2 * 1", "UTC", "2026-12-13T09:00:00Z"), "2026-12-14T09:00:00.000Z");
 });
 
 test("across DST, a skipped time fires after the jump and a repeated time fires once, at its first occurrence", () => {
