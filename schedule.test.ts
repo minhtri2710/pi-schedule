@@ -1010,3 +1010,27 @@ test("a message the user writes cancels pending cancelOn any reminders; schedule
   }
 });
 
+
+test("a message the user writes also cancels a cancelOn any one-shot already sent and not yet seen starting", async () => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  try {
+    env.idle = false;
+    await ext.run("in 30m --cancel-on any are you there?");
+    const open = await shared();
+    const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: Schedule) => item.prompt);
+    env.idle = true;
+    await markDue(open.harness);
+    ext.emit("agent_settled");
+    await until(() => sent.length > 0);
+    assert.deepEqual(await left(), [], "taken: awaiting confirmation");
+    await ext.emit("message_start", { message: { role: "user", content: "back now" } });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // No message confirmed it and the agent settles: a prompt still held would be put back.
+    env.idle = false;
+    await ext.emit("agent_settled");
+    assert.deepEqual(await left(), [], "cancelled in flight: not put back");
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});

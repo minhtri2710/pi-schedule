@@ -313,17 +313,18 @@ export default function (pi: ExtensionAPI) {
     const current = await open?.catch(() => undefined);
     if (!current || gen !== generation) return;
     const schedules = (await current.harness.snapshot(Schedules, C))?.schedules ?? [];
-    for (const item of schedules) if (item.cancelOn === "any" && gen === generation) await cancelSchedule(current.harness, item.id);
+    // A one-shot taken and sent but not yet seen starting is in no list; the user writing first cancels it too.
+    const inFlight = unconfirmed?.harness === current.harness && unconfirmed.due.cancelOn === "any" ? [unconfirmed.due.id] : [];
+    for (const id of [...schedules.filter((item) => item.cancelOn === "any").map((item) => item.id), ...inFlight]) if (gen === generation) await cancelSchedule(current.harness, id);
   };
   pi.on("message_start", (event) => {
     const { message } = event;
     if (message.role !== "user" && message.role !== "custom") return;
     const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
-    if (message.role === "user" && open && !isScheduledText(text)) cancelOnMessage(generation).catch(report);
-    if (!unconfirmed) return;
     // A model-created prompt goes out as pi-schedule's custom message, a user's as a user message: only that message confirms it.
-    if (unconfirmed.due.by === "model" ? message.role !== "custom" || message.customType !== "pi-schedule" : message.role !== "user") return;
-    if (text.startsWith(scheduledPrefix(unconfirmed.due))) detach();
+    const confirmed = unconfirmed !== undefined && (unconfirmed.due.by === "model" ? message.role === "custom" && message.customType === "pi-schedule" : message.role === "user") && text.startsWith(scheduledPrefix(unconfirmed.due));
+    if (confirmed) detach();
+    else if (message.role === "user" && open && !isScheduledText(text)) cancelOnMessage(generation).catch(report);
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {
