@@ -1034,3 +1034,26 @@ test("a message the user writes also cancels a cancelOn any one-shot already sen
     await ext.emit("session_shutdown", { reason: "quit" });
   }
 });
+
+test("a reload's grace starts after its put-back finishes, so the stray close cannot overlap it", async (t) => {
+  const { RELOAD_GRACE_MS } = await import("./index.ts");
+  const { ext, hold, release, held, env, load } = await unconfirmedOneShot("");
+  const graces: number[] = [];
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = ((fn: any, ms?: number, ...args: any[]) => { if (ms === RELOAD_GRACE_MS) graces.push(held()); return real(fn, ms, ...args); }) as typeof setTimeout;
+  t.after(() => { globalThis.setTimeout = real; });
+  hold();
+  env.idle = false;
+  const reloading = ext.emit("session_shutdown", { reason: "reload" }) as Promise<void>;
+  await until(() => held() > 0);
+  for (let i = 0; i < 10; i++) await new Promise((resolve) => real(resolve, 5));
+  assert.deepEqual(graces, [], "no grace runs while the put-back is held");
+  release();
+  await reloading;
+  assert.equal(graces.length, 1, "the grace starts once the reload is done with the store");
+  globalThis.setTimeout = real;
+  // The next instance takes the store over and quits, closing it.
+  const next = await load();
+  await next.emit("session_start");
+  await next.emit("session_shutdown", { reason: "quit" });
+});

@@ -356,12 +356,16 @@ export default function (pi: ExtensionAPI) {
         // The store and its lock stay open for the next instance.
         const token = {};
         retained().set(prevKey!, token);
-        setTimeout(closeStray, RELOAD_GRACE_MS, prevKey!, token).unref?.();
-        const current = await prevOpen.catch(() => undefined);
-        await stop?.().catch(() => {});
-        await delivering?.catch(() => {});
-        await restore(lost).catch(report);
-        if (current) await restored(current.harness);
+        try {
+          const current = await prevOpen.catch(() => undefined);
+          await stop?.().catch(() => {});
+          await delivering?.catch(() => {});
+          await restore(lost).catch(report);
+          if (current) await restored(current.harness);
+        } finally {
+          // The grace starts once this instance is done with the store, so a stray close cannot overlap its put-back.
+          setTimeout(closeStray, RELOAD_GRACE_MS, prevKey!, token).unref?.();
+        }
       } else if (prevOpen) await closeSession(prevOpen, prevKey!, stop, () => delivering, lost);
       if (event.reason !== "reload") closeStrays();
     } finally {
