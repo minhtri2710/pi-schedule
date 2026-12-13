@@ -10,6 +10,8 @@ import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/s
 
 // `reportTo`: where the store's reports go. A reload keeps this record for the next instance, which points it at its own `report`.
 type Open = { harness: Harness; release: () => Promise<void>; reportTo: (error: unknown) => void };
+/** Codemode reaches these tools as one deferred namespace: the prompt lists a line for it, and api() shows the tools with their guidelines. */
+const TOOL_EXPOSURE = { exposure: "deferred" as const, namespace: { name: "schedule", description: "Durable reminder prompts for this session: once (in), every interval or cron; list or cancel them.", instructions: "Each repeat costs a turn, so use every and cron sparingly. api(\"schedule\") has the whole documentation." } };
 const STATUS = "pi-schedule";
 // A reload replaces this module but keeps the process, its lock, and the open harness; the next instance reuses them.
 const opened = () => processState("pi-schedule.open", () => new Map<string, Promise<Open>>());
@@ -373,7 +375,7 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.registerTool({
+  pi.registerTool({ ...TOOL_EXPOSURE,
     name: "schedule",
     label: "Schedule",
     description: "Durable reminders for this session: create one that sends you a prompt once (in), repeatedly at an interval (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
