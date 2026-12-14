@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
+import { processLockState } from "@earendil-works/chord/workers/child";
+import { databasePath } from "@minhtri2710/pi-durable-shared/session-store";
+import { sessionLockName } from "@minhtri2710/pi-durable-shared/session-lock";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, Harness, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
@@ -109,8 +113,9 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
     await second.emit("session_start");
     await second.run("list");
     assert.match(notes.at(-1)!, /standup/);
+    assert.equal(await lockState(ctx), "held", "the reload kept the lock");
     await second.emit("session_shutdown", { reason: "quit" });
-    assert.equal((await readdir(dir)).find((name) => name.endsWith(".lock")), undefined);
+    assert.equal(await lockState(ctx), "free");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -135,8 +140,9 @@ test("a reload that loads index.ts again finds the store and lock the old copy o
     await second.emit("session_start");
     await second.run("list");
     assert.match(notes.at(-1)!, /standup/, "the new copy reads what the old one stored");
+    assert.equal(await lockState(ctx), "held", "the reload kept the lock");
     await second.emit("session_shutdown", { reason: "quit" });
-    assert.equal((await readdir(dir)).find((name) => name.endsWith(".lock")), undefined);
+    assert.equal(await lockState(ctx), "free");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -153,6 +159,11 @@ function harnessFor(dir: string, session = crypto.randomUUID()) {
     return { emit: (name: string, event: any = {}, at: any = ctx) => handlers.get(name)!(event, at), run: (args: string) => commands.get("schedule").handler(args, ctx), tool: (params: object, at: any = ctx) => tools.get("schedule").execute("id", params, undefined, undefined, at) };
   } };
 }
+/** Whether the kernel lock on a session's store is held, by this process or another. */
+const lockState = (ctx: { sessionManager: { getSessionDir(): string; getSessionId(): string } }) => {
+  const { path } = databasePath(ctx as any, "pi-schedule");
+  return processLockState(sessionLockName(join(realpathSync(dirname(path)), basename(path))), C);
+};
 const shared = async () => { const all = (globalThis as any)[Symbol.for("pi-schedule.open")] as Map<string, Promise<any>>; return await [...all.values()].at(-1)!; };
 const markDue = (harness: Harness) => harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
 const until = async (check: () => boolean) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); };
@@ -316,34 +327,6 @@ test("a prompt Pi rejects after the send returns is put back; one that starts is
   assert.equal(sent.length, 2);
 });
 
-test("two Pis reclaiming the same dead lock admit one owner", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "schedule-race-"));
-  const { spawnSync } = await import("node:child_process");
-  const { createRequire, syncBuiltinESMExports } = await import("node:module");
-  const fs = createRequire(import.meta.url)("node:fs"), fsp = createRequire(import.meta.url)("node:fs/promises");
-  const { readFileSync, writeFileSync } = fs, readFile = fsp.readFile;
-  const { ctx, load } = harnessFor(dir);
-  try {
-    const first = await load();
-    await first.run("list");
-    await first.emit("session_shutdown", { reason: "quit" });
-    const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!, lockPath = join(dir, `${sqlite}.lock`);
-    writeFileSync(lockPath, String(spawnSync(process.execPath, ["-e", ""]).pid));
-    // Right after this Pi reads the dead pid, another Pi (alive: our parent) reclaims the lock first.
-    let raced = false;
-    const race = (text: string, path: unknown) => { if (!raced && path === lockPath) { raced = true; writeFileSync(lockPath, String(process.ppid)); } return text; };
-    fs.readFileSync = (path: any, ...rest: any[]) => race(readFileSync(path, ...rest), path);
-    fsp.readFile = async (path: any, ...rest: any[]) => race(await readFile(path, ...rest), path);
-    syncBuiltinESMExports();
-    const again = harnessFor(dir, ctx.sessionManager.getSessionId());
-    await assert.rejects((await again.load()).run("list"));
-    assert.equal(readFileSync(lockPath, "utf8"), String(process.ppid));
-  } finally {
-    fs.readFileSync = readFileSync; fsp.readFile = readFile; syncBuiltinESMExports();
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
 test("a store whose permissions cannot be set fails the open and releases its lock", async () => {
   const dir = await mkdtemp(join(tmpdir(), "schedule-chmod-"));
   const { createRequire, syncBuiltinESMExports } = await import("node:module");
@@ -351,19 +334,17 @@ test("a store whose permissions cannot be set fails the open and releases its lo
   try {
     fsp.chmod = async () => { throw new Error("chmod failed"); };
     syncBuiltinESMExports();
-    await assert.rejects((await harnessFor(dir).load()).run("list"), /chmod failed/);
-    assert.deepEqual((await readdir(dir)).filter((name) => name.endsWith(".lock")), []);
+    const session = harnessFor(dir);
+    await assert.rejects((await session.load()).run("list"), /chmod failed/);
+    assert.equal(await lockState(session.ctx), "free");
   } finally {
     fsp.chmod = chmod; syncBuiltinESMExports();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test("a failed open closes its storage and releases the lock; a quit whose close fails still releases it; a dead process's lock is reclaimed", async () => {
+test("a failed open closes its storage and releases the lock; a quit whose close fails still releases it", async () => {
   const dir = await mkdtemp(join(tmpdir(), "schedule-lock-"));
-  const { spawnSync } = await import("node:child_process");
-  const { writeFile } = await import("node:fs/promises");
-  const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
   const real = Harness.open;
   try {
     const { ctx, load } = harnessFor(dir);
@@ -372,23 +353,15 @@ test("a failed open closes its storage and releases the lock; a quit whose close
     await assert.rejects((await load()).run("list"), /open failed/);
     (Harness as any).open = real;
     assert.equal(storage.closed, true);
-    assert.deepEqual(await locks(), []);
+    assert.equal(await lockState(ctx), "free");
     const ext = await load();
     await ext.run("list");
     const open = await shared();
     const close = open.harness.close.bind(open.harness);
     open.harness.close = async () => { throw new Error("close failed"); };
     await assert.rejects(Promise.resolve(ext.emit("session_shutdown", { reason: "quit" })), /close failed/);
-    assert.deepEqual(await locks(), []);
+    assert.equal(await lockState(ctx), "free");
     await close(C);
-    // A lock whose process has exited.
-    const sqlite = (await readdir(dir)).find((name) => name.endsWith(".sqlite"))!;
-    await writeFile(join(dir, `${sqlite}.lock`), String(spawnSync(process.execPath, ["-e", ""]).pid));
-    const again = harnessFor(dir, ctx.sessionManager.getSessionId());
-    const next = await again.load();
-    await next.run("list");
-    await next.emit("session_shutdown", { reason: "quit" });
-    assert.deepEqual(await locks(), []);
   } finally {
     (Harness as any).open = real;
     await rm(dir, { recursive: true, force: true });
@@ -412,9 +385,8 @@ test("switching sessions closes the prior store and lock, clears paused state, a
     ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} },
     isIdle: () => idle,
   });
-  const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
+  const ctxA = ctxFor("session-a"), ctxB = ctxFor("session-b");
   try {
-    const ctxA = ctxFor("session-a"), ctxB = ctxFor("session-b");
     idle = false;
     await commands.get("schedule").handler("in 30m task-a", ctxA);
     const openA = await shared();
@@ -429,16 +401,17 @@ test("switching sessions closes the prior store and lock, clears paused state, a
     await handlers.get("session_start")!({}, ctxB);
     await commands.get("schedule").handler("in 30m task-b", ctxB);
     // Session A's lock must be released once its close settles; only session B's lock remains.
-    for (let i = 0; i < 100 && (await locks()).length !== 1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal((await locks()).length, 1);
+    for (let i = 0; i < 100 && (await lockState(ctxA)) !== "free"; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual([await lockState(ctxA), await lockState(ctxB)], ["free", "held"]);
     const openB = await shared();
     idle = true;
     await markDue(openB.harness);
     await until(() => sent.some((text) => text.includes("task-b")));
     assert.ok(sent.some((text) => text.includes("task-b")));
     await handlers.get("session_shutdown")!({ reason: "quit" }, ctxB);
-    assert.deepEqual(await locks(), []);
+    assert.deepEqual([await lockState(ctxA), await lockState(ctxB)], ["free", "free"]);
   } finally {
+    await handlers.get("session_shutdown")!({ reason: "quit" }, ctxB);
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -639,10 +612,9 @@ test("switching sessions puts the old session's unconfirmed prompt back and deli
 test("a store a reload left open is closed after the grace when no instance takes it over, and kept when one does", async (t) => {
   const { RELOAD_GRACE_MS } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "schedule-grace-"));
-  const locks = async () => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
   const settle = async (check: () => Promise<boolean>) => { for (let i = 0; i < 500 && !(await check()); i++) await new Promise((resolve) => setImmediate(resolve)); };
+  const session = harnessFor(dir);
   try {
-    const session = harnessFor(dir);
     const first = await session.load();
     await first.run("in 30m standup");
     t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -656,10 +628,10 @@ test("a store a reload left open is closed after the grace when no instance take
     await next.emit("session_shutdown", { reason: "reload" });
     t.mock.timers.tick(1);
     await settle(async () => false);
-    assert.equal((await locks()).length, 1, "an earlier reload's timer leaves a store a later reload keeps");
+    assert.equal(await lockState(session.ctx), "held", "an earlier reload's timer leaves a store a later reload keeps");
     t.mock.timers.tick(RELOAD_GRACE_MS - 1);
-    await settle(async () => (await locks()).length === 0);
-    assert.deepEqual(await locks(), [], "no instance followed the reload: the store and its lock are closed");
+    await settle(async () => (await lockState(session.ctx)) === "free");
+    assert.equal(await lockState(session.ctx), "free", "no instance followed the reload: the store and its lock are closed");
   } finally {
     t.mock.timers.reset();
     await rm(dir, { recursive: true, force: true });
@@ -668,19 +640,19 @@ test("a store a reload left open is closed after the grace when no instance take
 
 test("a store a reload left open is closed when the next instance opens another session or quits", async () => {
   const dirA = await mkdtemp(join(tmpdir(), "schedule-stray-a-")), dirB = await mkdtemp(join(tmpdir(), "schedule-stray-b-"));
-  const locks = async (dir: string) => (await readdir(dir)).filter((name) => name.endsWith(".lock"));
+  const sessionA = harnessFor(dirA), sessionB = harnessFor(dirB);
   try {
-    const first = await harnessFor(dirA).load();
+    const first = await sessionA.load();
     await first.run("in 30m standup");
     await first.emit("session_shutdown", { reason: "reload" });
-    assert.equal((await locks(dirA)).length, 1, "the reload keeps the lock for the next instance");
-    const second = harnessFor(dirB), next = await second.load();
+    assert.equal(await lockState(sessionA.ctx), "held", "the reload keeps the lock for the next instance");
+    const next = await sessionB.load();
     await next.run("in 30m other");
-    assert.deepEqual(await locks(dirA), [], "opening another session closed the stray store");
+    assert.equal(await lockState(sessionA.ctx), "free", "opening another session closed the stray store");
     await next.emit("session_shutdown", { reason: "reload" });
     const third = await harnessFor(dirB).load();
     await third.emit("session_shutdown", { reason: "quit" });
-    assert.deepEqual(await locks(dirB), [], "quitting without reopening released the stray lock");
+    assert.equal(await lockState(sessionB.ctx), "free", "quitting without reopening released the stray lock");
   } finally {
     await rm(dirA, { recursive: true, force: true });
     await rm(dirB, { recursive: true, force: true });
@@ -746,22 +718,21 @@ test("a store whose watcher fails to start is closed at once, another session's 
     if (!failed) { failed = true; harness.watchDoc = async () => { throw new Error("watch broke"); }; }
     return harness;
   };
-  const locks = async (path: string) => (await readdir(path)).filter((name) => name.endsWith(".lock"));
   t.after(async () => { (Harness as any).open = original; await rm(dir, { recursive: true, force: true }); await rm(other, { recursive: true, force: true }); });
   // Another session's store, opened before the failure and still in use.
   failed = true;
-  const neighbour = await harnessFor(other).load();
+  const neighbourSession = harnessFor(other), neighbour = await neighbourSession.load();
   await neighbour.run("in 30m kept");
   failed = false;
-  const ext = await harnessFor(dir).load();
+  const session = harnessFor(dir), ext = await session.load();
   await assert.rejects(ext.run("list"), /watch broke/);
-  assert.deepEqual(await locks(dir), [], "the failed open released its lock at once");
-  assert.equal((await locks(other)).length, 1, "the other session's store stayed open");
+  assert.equal(await lockState(session.ctx), "free", "the failed open released its lock at once");
+  assert.equal(await lockState(neighbourSession.ctx), "held", "the other session's store stayed open");
   await ext.run("in 30m again");
-  assert.equal((await locks(dir)).length, 1, "a retry opened the store afresh");
+  assert.equal(await lockState(session.ctx), "held", "a retry opened the store afresh");
   await ext.emit("session_shutdown", { reason: "quit" });
   await neighbour.emit("session_shutdown", { reason: "quit" });
-  assert.deepEqual([...await locks(dir), ...await locks(other)], []);
+  assert.deepEqual([await lockState(session.ctx), await lockState(neighbourSession.ctx)], ["free", "free"]);
 });
 
 test("review fixes: duration rounding, prompt char limit, extra args check, and lazy session_start", async (t) => {
