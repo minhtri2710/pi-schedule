@@ -1028,3 +1028,100 @@ test("a reload's grace starts after its put-back finishes, so the stray close ca
   await next.emit("session_start");
   await next.emit("session_shutdown", { reason: "quit" });
 });
+
+test("a stale openFor racing reload shutdown leaves retained() intact and does not leak the store or overwrite reportTo", async (t) => {
+  const { RELOAD_GRACE_MS } = await import("./index.ts");
+  const dir = await mkdtemp(join(tmpdir(), "schedule-open-race-"));
+  const original = Harness.open;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let openEntered = false;
+  let capturedOnReport: ((report: any) => void) | undefined;
+  (Harness as any).open = async (...args: any[]) => {
+    openEntered = true;
+    capturedOnReport = args[1]?.onReport;
+    await gate;
+    return (original as any).apply(Harness, args);
+  };
+  t.after(async () => { (Harness as any).open = original; t.mock.timers.reset(); await rm(dir, { recursive: true, force: true }); });
+  const staleStatuses: (string | undefined)[] = [];
+  const nextStatuses: (string | undefined)[] = [];
+  const session = harnessFor(dir);
+  const key = databasePath(session.ctx as any, "pi-schedule").path;
+  const retainedMap = () => (globalThis as any)[Symbol.for("pi-schedule.retained")] as Map<string, object>;
+  const { default: extension } = await import("./index.ts");
+  const makeInstance = (statuses: (string | undefined)[]) => {
+    const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>();
+    const ctx = { ...session.ctx, ui: { setStatus: (_k: string, text?: string) => statuses.push(text), notify: () => {} } };
+    extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: () => {}, sendUserMessage: () => {} } as any);
+    return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx) };
+  };
+  const first = makeInstance(staleStatuses);
+  const second = makeInstance(nextStatuses);
+  const opening = first.run("list");
+  await until(() => openEntered);
+  // Reload shutdown runs while first's openStore is still pending.
+  const reloading = first.emit("session_shutdown", { reason: "reload" }) as Promise<void>;
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(retainedMap().has(key), true);
+  // Second instance takes over? First verify stale openFor doesn't clear retained() or clobber reportTo.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  release();
+  await Promise.all([opening, reloading]);
+  assert.equal(retainedMap().has(key), true, "stale openFor must not delete retained entry");
+  assert.equal(await lockState(session.ctx), "held");
+  // Wait for reload grace: because retained() stayed intact, closeStray closes the store and frees the lock.
+  t.mock.timers.tick(RELOAD_GRACE_MS);
+  t.mock.timers.reset();
+  for (let i = 0; i < 200 && (await lockState(session.ctx)) !== "free"; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(await lockState(session.ctx), "free", "retained store closed after reload grace");
+
+  // Also verify stale openFor does not overwrite reportTo after a newer instance already took ownership.
+  openEntered = false;
+  let release2!: () => void;
+  const gate2 = new Promise<void>((resolve) => { release2 = resolve; });
+  (Harness as any).open = async (...args: any[]) => {
+    openEntered = true;
+    capturedOnReport = args[1]?.onReport;
+    await gate2;
+    return (original as any).apply(Harness, args);
+  };
+  const third = makeInstance(staleStatuses);
+  const fourth = makeInstance(nextStatuses);
+  const opening3 = third.run("list");
+  await until(() => openEntered);
+  const reloading3 = third.emit("session_shutdown", { reason: "reload" }) as Promise<void>;
+  const starting4 = fourth.emit("session_start") as Promise<void>;
+  release2();
+  await Promise.all([opening3, reloading3, starting4]);
+  await fourth.run("list");
+  staleStatuses.length = 0;
+  nextStatuses.length = 0;
+  capturedOnReport?.({ kind: "error", error: new Error("boom") });
+  assert.deepEqual(staleStatuses, [], "stale instance did not clobber reportTo");
+  assert.deepEqual(nextStatuses, ["boom"], "active instance receives report");
+  await fourth.emit("session_shutdown", { reason: "quit" });
+});
+
+test("describe strips Cf bidi chars and report flattens control and Cf chars before setStatus", async () => {
+  const { env, statuses, load } = harnessFor("");
+  const ext = await load();
+  try {
+    const created = await ext.tool({ action: "create", in: "30m", prompt: "hi\u202e\u200b\u2066there" });
+    const listed = (await ext.tool({ action: "list" })).content[0].text as string;
+    assert.match(listed, /hithere/);
+    assert.doesNotMatch(listed, /\p{Cf}/u);
+    await ext.tool({ action: "cancel", id: created.details.id });
+    env.idle = false;
+    env.send = () => { throw new Error("bad\u001b]0;pwn\u0007\n\u202estatus\u001b[31m!"); };
+    await ext.run("in 30m trigger");
+    env.idle = true;
+    await markDue(await (await shared()).harness);
+    ext.emit("agent_settled");
+    await until(() => statuses.some((text) => text?.includes("bad status!")));
+    assert.ok(statuses.includes("bad status!"));
+    assert.ok(statuses.every((text) => text === undefined || !/[\u0000-\u001f\u007f-\u009f\p{Cf}]/u.test(text)));
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
+});

@@ -34,8 +34,13 @@ const ScheduleSchema = Type.Object({
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
+const flattenStatus = (text: string) =>
+  text
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
+    .replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, " ")
+    .trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
-const describe = (item: Schedule) => `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}` : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "")}`;
+const describe = (item: Schedule) => `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}` : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "")}`;
 const COMMAND_USAGE = "Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt> · /schedule list · /schedule cancel <id> (durations " + DURATION_RANGE + ", e.g. 30m, 2h, 1d)";
 
 /**
@@ -137,9 +142,9 @@ export default function (pi: ExtensionAPI) {
       shared.catch(() => { if (store.get(key) === shared) store.delete(key); });
     }
     const current: Open = await shared;
+    if (gen !== generation) return current;
     current.reportTo = report;
     retained().delete(key);
-    if (gen !== generation) return current;
     try {
       const watch = (await current.harness.watchDoc(Schedules, C))!;
       if (gen !== generation) { await watch.stop().catch(() => {}); return current; }
@@ -234,7 +239,7 @@ export default function (pi: ExtensionAPI) {
     cancelling.set(id, tracked);
     return tracked;
   };
-  const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error));
+  const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, flattenStatus(error instanceof Error ? error.message : String(error)));
   const kick = () => { deliver().catch(report); };
 
   function closeSession(prevOpen: Promise<Open>, prevKey: string, prevStop: (() => Promise<unknown>) | undefined, prevDelivering: () => Promise<void> | undefined, lost: { harness: Harness; due: Schedule } | undefined): Promise<void> {
@@ -308,7 +313,7 @@ export default function (pi: ExtensionAPI) {
     }
     const opening = ensure(ctx);
     const gen = generation;
-    void opening.then(() => gen === generation ? deliver() : undefined).catch((error) => { if (gen === generation) ctx.ui.setStatus(STATUS, error instanceof Error ? error.message : String(error)); });
+    void opening.then(() => gen === generation ? deliver() : undefined).catch((error) => { if (gen === generation) ctx.ui.setStatus(STATUS, flattenStatus(error instanceof Error ? error.message : String(error))); });
   });
   // A one-shot set to be cancelled by any message goes when the user writes before it is due; prompts schedules deliver do not count.
   const cancelOnMessage = async (gen: number) => {
