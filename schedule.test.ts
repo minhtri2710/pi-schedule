@@ -1125,3 +1125,65 @@ test("describe strips Cf bidi chars and report flattens control and Cf chars bef
     await ext.emit("session_shutdown", { reason: "quit" });
   }
 });
+
+test("in-flight cancel in one session does not collide with or suppress restore of the same 8-char id in another session", async (t) => {
+  const dirA = await mkdtemp(join(tmpdir(), "schedule-collide-a-"));
+  const dirB = await mkdtemp(join(tmpdir(), "schedule-collide-b-"));
+  const hA = harnessFor(dirA);
+  const ctxB = hA.contextFor(crypto.randomUUID());
+  const ctxBDir = { ...ctxB, sessionManager: { getSessionDir: () => dirB, getSessionId: () => ctxB.sessionManager.getSessionId() } };
+  const ext = await hA.load();
+  t.after(async () => {
+    await ext.emit("session_shutdown", { reason: "quit" }, ctxBDir);
+    await rm(dirA, { recursive: true, force: true });
+    await rm(dirB, { recursive: true, force: true });
+  });
+  const sharedId = "deadbeef";
+  // Session A: create one-shot, rename to sharedId, take it unconfirmed, hold cancel in flight.
+  hA.env.idle = false;
+  await ext.tool({ action: "create", in: "1h", prompt: "from A" }, hA.ctx);
+  const openA = await shared();
+  await openA.harness.commit(async (tx: any) => {
+    const doc = await tx.doc(Schedules);
+    doc.schedules[0].id = sharedId;
+    doc.schedules[0].due = true;
+  }, C);
+  hA.env.idle = true;
+  ext.emit("agent_settled", {}, hA.ctx);
+  await until(() => hA.custom.length === 1);
+
+  const commitA = openA.harness.commit.bind(openA.harness);
+  let cancelHeld = 0, releaseA!: () => void;
+  const gateA = new Promise<void>((resolve) => { releaseA = resolve; });
+  openA.harness.commit = async (...args: any[]) => { cancelHeld++; await gateA; return commitA(...(args as [any, any])); };
+  const cancelA = ext.run(`cancel ${sharedId}`);
+  await until(() => cancelHeld > 0);
+
+  // Switch to session B while A's cancel of `deadbeef` is still in flight.
+  hA.env.idle = false;
+  ext.emit("session_start", {}, ctxBDir);
+  await ext.tool({ action: "create", in: "1h", prompt: "from B" }, ctxBDir);
+  const openB = await shared();
+  assert.notEqual(openB.harness, openA.harness);
+  await openB.harness.commit(async (tx: any) => {
+    const doc = await tx.doc(Schedules);
+    doc.schedules[0].id = sharedId;
+    doc.schedules[0].due = true;
+  }, C);
+  hA.env.idle = true;
+  ext.emit("agent_settled", {}, ctxBDir);
+  await until(() => hA.custom.length === 2);
+  assert.deepEqual((await openB.harness.snapshot(Schedules, C))!.schedules, [], "B's one-shot taken unconfirmed");
+
+  // Put back B's unconfirmed one-shot while A's cancel for the same id is STILL held in flight.
+  hA.env.idle = false;
+  const restoreB = ext.emit("agent_settled", {}, ctxBDir) as Promise<void>;
+  await restoreB;
+  assert.deepEqual((await openB.harness.snapshot(Schedules, C))!.schedules.map((s: any) => [s.id, s.prompt, s.due]), [[sharedId, "from B", true]]);
+
+  // Now release A's cancel and confirm B's restored schedule stays intact.
+  releaseA();
+  await cancelA;
+  assert.equal(hA.notes.at(-1), `Cancelled ${sharedId}.`);
+  assert.deepEqual((await openB.harness.snapshot(Schedules, C))!.schedules.map((s: any) => [s.id, s.prompt, s.due]), [[sharedId, "from B", true]]);
+});

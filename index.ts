@@ -112,6 +112,17 @@ export default function (pi: ExtensionAPI) {
     return databasePath(ctx, "pi-schedule").path;
   }
 
+  const harnessKeys = new WeakMap<Harness, string>();
+  let nextHarnessId = 0;
+  const cancelKey = (harness: Harness, id: string) => {
+    let key = harnessKeys.get(harness);
+    if (key === undefined) {
+      key = String(++nextHarnessId);
+      harnessKeys.set(harness, key);
+    }
+    return `${key}:${id}`;
+  };
+
   async function openStore(ctx: ExtensionContext): Promise<Open> {
     const store = await openSessionStore(ctx, "pi-schedule");
     let harness: Harness | undefined;
@@ -120,6 +131,7 @@ export default function (pi: ExtensionAPI) {
       const registry = createRegistry();
       registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
       harness = await Harness.open(store.storage, { models: createModels(), registry, onReport: (r: Report) => record.reportTo(r.error ?? r.kind) }, C);
+      harnessKeys.set(harness, `${storeKey(ctx)}#${++nextHarnessId}`);
       harness.resume();
       await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
       return Object.assign(record, { harness, release: store.releaseLock });
@@ -213,7 +225,7 @@ export default function (pi: ExtensionAPI) {
   const cancelling = new Map<string, Promise<Schedule | undefined>>();
   const restore = (lost: { harness: Harness; due: Schedule } | undefined): Promise<void> => {
     if (!lost) return Promise.resolve();
-    const cancel = cancelling.get(lost.due.id);
+    const cancel = cancelling.get(cancelKey(lost.harness, lost.due.id));
     const entry = { harness: lost.harness, id: lost.due.id, done: Promise.resolve() };
     entry.done = (async () => {
       if (cancel && await cancel.catch(() => undefined)) return;
@@ -235,8 +247,9 @@ export default function (pi: ExtensionAPI) {
       if (inFlight && unconfirmed === inFlight) detach();
       return removed;
     })();
-    const tracked: Promise<Schedule | undefined> = run.finally(() => { if (cancelling.get(id) === tracked) cancelling.delete(id); });
-    cancelling.set(id, tracked);
+    const key = cancelKey(harness, id);
+    const tracked: Promise<Schedule | undefined> = run.finally(() => { if (cancelling.get(key) === tracked) cancelling.delete(key); });
+    cancelling.set(key, tracked);
     return tracked;
   };
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, flattenStatus(error instanceof Error ? error.message : String(error)));
