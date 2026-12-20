@@ -6,6 +6,7 @@ import { Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
 import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
+import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
 
 // `reportTo`: where the store's reports go. A reload keeps this record for the next instance, which points it at its own `report`.
@@ -20,8 +21,6 @@ const retained = () => processState("pi-schedule.retained", () => new Map<string
 const closing = () => processState("pi-schedule.closing", () => new Map<string, Promise<void>>());
 
 const CONFIRM_MS = 15_000;
-/** How long a store a reload left open waits for the next instance: if no instance takes it over by then (the reload disabled pi-schedule), it is closed with its lock. */
-export const RELOAD_GRACE_MS = 5_000;
 const when = (at: number) => new Date(at).toLocaleString();
 const ScheduleSchema = Type.Object({
   action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
@@ -383,7 +382,8 @@ export default function (pi: ExtensionAPI) {
           await restore(lost).catch(report);
           if (current) await restored(current.harness);
         } finally {
-          // The grace starts once this instance is done with the store, so a stray close cannot overlap its put-back.
+          // A store a reload left open waits RELOAD_GRACE_MS for the next instance, else it is closed with its lock (the reload
+          // disabled pi-schedule). The grace starts once this instance is done with the store, so a stray close cannot overlap its put-back.
           setTimeout(closeStray, RELOAD_GRACE_MS, prevKey!, token).unref?.();
         }
       } else if (prevOpen) await closeSession(prevOpen, prevKey!, stop, () => delivering, lost);

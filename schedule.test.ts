@@ -7,6 +7,7 @@ import test from "node:test";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { processLockState } from "@earendil-works/chord/workers/child";
 import { databasePath } from "@minhtri2710/pi-durable-shared/session-store";
+import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import { sessionLockName } from "@minhtri2710/pi-durable-shared/session-lock";
 import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, Harness, type TaskId } from "@earendil-works/pi-durable";
@@ -610,7 +611,6 @@ test("switching sessions puts the old session's unconfirmed prompt back and deli
 
 
 test("a store a reload left open is closed after the grace when no instance takes it over, and kept when one does", async (t) => {
-  const { RELOAD_GRACE_MS } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "schedule-grace-"));
   const settle = async (check: () => Promise<boolean>) => { for (let i = 0; i < 500 && !(await check()); i++) await new Promise((resolve) => setImmediate(resolve)); };
   const session = harnessFor(dir);
@@ -1007,7 +1007,6 @@ test("a message the user writes also cancels a cancelOn any one-shot already sen
 });
 
 test("a reload's grace starts after its put-back finishes, so the stray close cannot overlap it", async (t) => {
-  const { RELOAD_GRACE_MS } = await import("./index.ts");
   const { ext, hold, release, held, env, load } = await unconfirmedOneShot("");
   const graces: number[] = [];
   const real = globalThis.setTimeout;
@@ -1030,7 +1029,6 @@ test("a reload's grace starts after its put-back finishes, so the stray close ca
 });
 
 test("a stale openFor racing reload shutdown leaves retained() intact and does not leak the store or overwrite reportTo", async (t) => {
-  const { RELOAD_GRACE_MS } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "schedule-open-race-"));
   const original = Harness.open;
   let release!: () => void;
