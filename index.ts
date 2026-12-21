@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatSize, truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
@@ -405,7 +405,12 @@ export default function (pi: ExtensionAPI) {
       const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
       if (params.action === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
-        return { content: [{ type: "text" as const, text: schedules.length ? schedules.map(describe).join("\n") : "No schedules." }], details: { schedules } };
+        const raw = schedules.length ? schedules.map(describe).join("\n") : "No schedules.";
+        const out = truncateHead(raw);
+        const listed = out.truncated
+          ? `${out.content}\n\n[Output truncated: showing ${out.outputLines} of ${out.totalLines} lines (${formatSize(out.outputBytes)} of ${formatSize(out.totalBytes)}).]`
+          : out.content;
+        return { content: [{ type: "text" as const, text: listed }], details: { schedules } };
       }
       if (params.action === "cancel") {
         if (!params.id) throw new Error("cancel requires id");
