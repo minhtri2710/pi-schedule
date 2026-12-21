@@ -154,7 +154,7 @@ function harnessFor(dir: string, session = crypto.randomUUID()) {
   const env = { idle: true, send: (text: string) => { sent.push(text); }, sendMessage: (message: { customType: string; content: string }, options: any) => { custom.push({ ...message, options }); } };
   const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle };
   const contextFor = (other: string) => ({ ...ctx, sessionManager: { getSessionDir: () => dir, getSessionId: () => other } });
-  return { env, sent, custom, statuses, notes, ctx, contextFor, load: async () => {
+  return { env, sent, custom, statuses, notes, tools, ctx, contextFor, load: async () => {
     const { default: extension } = await import("./index.ts");
     extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: (tool: any) => tools.set(tool.name, tool), sendUserMessage: (text: string) => env.send(text), sendMessage: (message: any, options: any) => env.sendMessage(message, options) } as any);
     return { emit: (name: string, event: any = {}, at: any = ctx) => handlers.get(name)!(event, at), run: (args: string) => commands.get("schedule").handler(args, ctx), tool: (params: object, at: any = ctx) => tools.get("schedule").execute("id", params, undefined, undefined, at) };
@@ -1184,4 +1184,33 @@ test("in-flight cancel in one session does not collide with or suppress restore 
   await cancelA;
   assert.equal(hA.notes.at(-1), `Cancelled ${sharedId}.`);
   assert.deepEqual((await openB.harness.snapshot(Schedules, C))!.schedules.map((s: any) => [s.id, s.prompt, s.due]), [[sharedId, "from B", true]]);
+});
+
+test("schedule tool is sequential, declares outputSchema with structuredContent, and truncates oversized lists", async () => {
+  const h = harnessFor("");
+  const ext = await h.load();
+  try {
+    const def = h.tools.get("schedule");
+    assert.equal(def.executionMode, "sequential");
+    assert.ok(def.outputSchema);
+    assert.deepEqual(def.parameters.properties.action.enum, ["create", "list", "cancel"]);
+    const longPrompt = Array.from({ length: 120 }, (_, i) => `line ${i} ${"x".repeat(50)}`).join("\n");
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i++) {
+      const created = await ext.tool({ action: "create", in: "1h", prompt: longPrompt });
+      assert.equal(created.structuredContent.action, "create");
+      assert.equal(created.structuredContent.id, created.details.id);
+      ids.push(created.details.id);
+    }
+    const listed = await ext.tool({ action: "list" });
+    assert.match(listed.content[0].text, /\[Output truncated: showing \d+ of \d+ lines/);
+    assert.ok(Buffer.byteLength(listed.content[0].text, "utf8") < 60 * 1024);
+    assert.equal(listed.structuredContent.action, "list");
+    assert.equal(listed.structuredContent.truncated, true);
+    assert.equal(listed.structuredContent.schedules.length, 10);
+    const cancelled = await ext.tool({ action: "cancel", id: ids[0] });
+    assert.deepEqual(cancelled.structuredContent, { action: "cancel", id: ids[0] });
+  } finally {
+    await ext.emit("session_shutdown", { reason: "quit" });
+  }
 });
