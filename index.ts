@@ -396,6 +396,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool({ ...TOOL_EXPOSURE,
     name: "schedule",
     label: "Schedule",
+    executionMode: "sequential",
     description: "Durable reminders for this session: create one that sends you a prompt once (in), repeatedly at an interval (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
