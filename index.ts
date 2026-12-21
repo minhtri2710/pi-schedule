@@ -3,7 +3,7 @@ import { formatSize, truncateHead, type ExtensionAPI, type ExtensionContext } fr
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels, StringEnum, type JsonValue } from "@earendil-works/pi-ai";
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
 import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
@@ -35,6 +35,28 @@ const ScheduleSchema = Type.Object({
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
+const ScheduleItemSchema = Type.Object({
+  id: Type.String(),
+  prompt: Type.String(),
+  nextAt: Type.Number(),
+  fires: Type.Integer(),
+  due: Type.Boolean(),
+  every: Type.Optional(Type.Number()),
+  cron: Type.Optional(Type.String()),
+  tz: Type.Optional(Type.String()),
+  maxIterations: Type.Optional(Type.Integer()),
+  cancelOn: Type.Optional(Type.Literal("any")),
+  by: Type.Optional(Type.Literal("model")),
+});
+const ScheduleOutputSchema = Type.Object({
+  action: stringEnum(["create", "list", "cancel"] as const),
+  id: Type.Optional(Type.String()),
+  firstAt: Type.Optional(Type.Number()),
+  schedules: Type.Optional(Type.Array(ScheduleItemSchema)),
+  truncated: Type.Optional(Type.Boolean()),
+});
+type ScheduleOutput = Static<typeof ScheduleOutputSchema>;
+const scheduleItem = ({ taskId: _taskId, dueAt: _dueAt, ...item }: Schedule): Static<typeof ScheduleItemSchema> => item;
 const flattenStatus = (text: string) =>
   replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
@@ -399,10 +421,15 @@ export default function (pi: ExtensionAPI) {
     description: "Durable reminders for this session: create one that sends you a prompt once (in), repeatedly at an interval (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
+    outputSchema: ScheduleOutputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       ctxRef = ctx;
       const { harness } = await ensure(ctx);
-      const text = (value: string) => ({ content: [{ type: "text" as const, text: value }], details: {} });
+      const result = (value: string, details: Record<string, unknown>, structuredContent: ScheduleOutput) => ({
+        content: [{ type: "text" as const, text: value }],
+        details,
+        structuredContent: structuredContent as unknown as JsonValue,
+      });
       if (params.action === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
         const raw = schedules.length ? schedules.map(describe).join("\n") : "No schedules.";
@@ -410,19 +437,19 @@ export default function (pi: ExtensionAPI) {
         const listed = out.truncated
           ? `${out.content}\n\n[Output truncated: showing ${out.outputLines} of ${out.totalLines} lines (${formatSize(out.outputBytes)} of ${formatSize(out.totalBytes)}).]`
           : out.content;
-        return { content: [{ type: "text" as const, text: listed }], details: { schedules } };
+        return result(listed, { schedules }, { action: "list", schedules: schedules.map(scheduleItem), truncated: out.truncated });
       }
       if (params.action === "cancel") {
         if (!params.id) throw new Error("cancel requires id");
         const removed = await cancelSchedule(harness, params.id, "model");
         if (!removed) throw new Error(`No schedule ${params.id}`);
-        return { ...text(`Cancelled ${removed.id}.`), details: { id: removed.id } };
+        return result(`Cancelled ${removed.id}.`, { id: removed.id }, { action: "cancel", id: removed.id });
       }
       const { firstAt, ...timing } = planSchedule(params, Date.now());
       if (!params.prompt?.trim()) throw new Error("create requires prompt");
       const id = await addSchedule(harness, params.prompt.trim(), firstAt, { ...timing, by: "model" });
       const how = timing.cron ? `cron ${timing.cron} (${timing.tz})` : params.every !== undefined ? `every ${params.every}` : `in ${params.in}`;
-      return { ...text(`Scheduled ${id} ${how}${timing.maxIterations ? ` for ${timing.maxIterations} deliveries` : ""}; first at ${when(firstAt)}.`), details: { id, firstAt } };
+      return result(`Scheduled ${id} ${how}${timing.maxIterations ? ` for ${timing.maxIterations} deliveries` : ""}; first at ${when(firstAt)}.`, { id, firstAt }, { action: "create", id, firstAt });
     },
   });
   pi.registerCommand("schedule", {
