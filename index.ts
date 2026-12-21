@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { formatSize, truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
-import { createModels } from "@earendil-works/pi-ai";
+import { createModels, StringEnum, type JsonValue } from "@earendil-works/pi-ai";
+import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
 import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
@@ -22,8 +23,9 @@ const closing = () => processState("pi-schedule.closing", () => new Map<string, 
 
 const CONFIRM_MS = 15_000;
 const when = (at: number) => new Date(at).toLocaleString();
+const stringEnum = <T extends readonly string[]>(values: T, options?: { description?: string }) => Type.Unsafe<T[number]>(StringEnum(values, options));
 const ScheduleSchema = Type.Object({
-  action: Type.Union([Type.Literal("create"), Type.Literal("list"), Type.Literal("cancel")]),
+  action: stringEnum(["create", "list", "cancel"] as const),
   in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
   every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
   cron: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at the times of a five-field cron expression (minute hour day-of-month month day-of-week; *, */n, a-b, lists), e.g. 0 9 * * 1-5; may start with CRON_TZ=<IANA zone>" })),
@@ -34,10 +36,7 @@ const ScheduleSchema = Type.Object({
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
 });
 const flattenStatus = (text: string) =>
-  text
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, " ")
-    .trim();
+  replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
 const describe = (item: Schedule) => `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}` : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "")}`;
 const COMMAND_USAGE = "Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt> · /schedule list · /schedule cancel <id> (durations " + DURATION_RANGE + ", e.g. 30m, 2h, 1d)";
