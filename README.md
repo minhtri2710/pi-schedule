@@ -1,22 +1,63 @@
 # pi-schedule
 
-Durable reminders and repeating prompts for a Pi session, built on `pi-durable`. Schedules survive restarts: each one is a durable task asleep in a SQLite store next to the session. A time that passes while Pi is closed fires once when the session opens again; a repeating schedule then moves to its next slot instead of firing every missed one.
+pi-schedule makes Pi remind itself. Set a prompt for later, or repeat it, and Pi receives it when the time comes, once it is free.
 
-The session store and lock come from [@minhtri2710/pi-durable-shared](https://www.npmjs.com/package/@minhtri2710/pi-durable-shared); for a local checkout run `npm install --no-save --install-links ../pi-durable-shared` after `npm install` (not `npm link`, see that README).
+![Two schedules listed: one every two hours, one on weekday mornings, each with its next time](docs/images/list.png)
+
+## What you can do with it
+
+- **Send something later.** "In 30 minutes, check the deploy."
+- **Repeat it.** Every two hours, or at set times such as weekday mornings.
+- **Drop a reminder that no longer matters.** It can cancel itself if you write first.
+- **Ask in plain words.** Pi can create, list and cancel its own schedules.
+- **Keep them across restarts.** Schedules are saved with the session.
+
+## Install
+
+You need Pi 1.11 or newer, Node 22.18 or newer, and a model you are signed in to.
 
 ```sh
-cd <path-to>/pi-schedule && npm install --legacy-peer-deps
-pi install <path-to>/pi-schedule
+pi install https://github.com/minhtri2710/pi-schedule
 ```
 
-- `/schedule in 30m [--cancel-on any] <prompt>`: send `<prompt>` once, in 30 minutes. With `--cancel-on any`, a message the user writes before then cancels it; a prompt a schedule delivered does not count.
-- `/schedule every 2h [--max <n>] <prompt>`: send it every two hours; `--max <n>` ends it after `n` deliveries.
-- `/schedule cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt>`: send it at the times of a five-field cron expression, such as `/schedule cron 0 9 * * 1-5 standup notes`.
-- `/schedule list`, `/schedule cancel <id>`.
-- The `schedule` tool gives the model the same three actions: `create` with exactly one of `in`, `every` or `cron` and a `prompt` (plus `tz` with `cron`, `maxIterations` with `every` or `cron`, `cancelOn: "any"` with `in`), `list`, and `cancel` with an `id`. It has the same limits as the command. A repeating schedule costs the model a turn each time it fires, so the tool's description asks it to use `every` and `cron` sparingly and to give them `maxIterations` when the work has an end; schedules show in the status bar and `/schedule cancel` stops any of them.
+Then turn on Pi's code mode, which the model uses to reach the schedule tool (the `/schedule` command works without it). Code mode lets the model call tools from short scripts, and it is off by default. Add this to `~/.pi/agent/settings.json`, or add `"+codemode"` to the list if you already have one:
 
-A cron expression has five fields, minute (0-59), hour (0-23), day of month (1-31), month (1-12) and day of week (0-7, where 0 and 7 are Sunday), each `*`, `*/n`, `a`, `a-b`, `a-b/n` or a comma list of these; names such as `MON` are not accepted. When both day fields are restricted, a date matching either fires, as in Vixie cron. The fields are read in an IANA time zone: a `CRON_TZ=<zone>` prefix or `tz` (both must name the same zone when both are given), else the host's zone, which is stored with the schedule so it keeps firing in that zone. A wall-clock time that a DST change repeats fires once, at its first occurrence; one that DST skips fires the same distance after the jump. An expression that matches no date within eight years (`0 0 31 2 *`) is refused.
+```json
+{ "defaultTools": ["+codemode"] }
+```
 
-`maxIterations` (`--max`) counts deliveries, so `[scheduled <id> 2/5]` starts the second of five; the schedule leaves the list after its last one. `cancelOn: "any"` (`--cancel-on any`) is for a one-shot reminder that is moot once the user writes: any user message other than a delivered schedule prompt cancels every such reminder of the session.
+Restart Pi.
 
-Durations run from 1m (60s) to 366d with units `s`, `m`, `h`, `d` (decimals such as `1.5h` are accepted). At most 20 schedules exist at once and a prompt is at most 8000 characters. A due prompt is sent once Pi is idle, so it never interrupts a run: a schedule made with `/schedule` goes in as a user message, one made by the model through the `schedule` tool as a custom `pi-schedule` message. Pi does not tell an extension when it refuses a send, so a prompt not seen starting within 15 seconds is put back and sending pauses until the next run ends. Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time; a lock left by a process that has exited is reclaimed on the next open. A `/reload` keeps the store and its lock open for the reloaded instance; when no instance takes them over within 5 seconds (the reload disabled pi-schedule), they are closed.
+## First schedule
+
+```text
+/schedule in 30m Check whether the tests still pass
+```
+
+The status bar shows how many schedules are waiting and when the next one is due.
+
+## Commands
+
+| Type | What it does |
+| --- | --- |
+| `/schedule in 30m <prompt>` | Once, after a delay |
+| `/schedule every 2h <prompt>` | Repeat at an interval |
+| `/schedule cron 0 9 * * 1-5 <prompt>` | Repeat at set times: here 9:00, Monday to Friday |
+| `/schedule list` | Show them |
+| `/schedule cancel <id>` | Remove one |
+
+Add these before the prompt:
+
+- `--max 5`: stop a repeating schedule after five times.
+- `--cancel-on any`: with `in`, cancel it if you write anything first.
+
+The five `cron` fields are minute, hour, day of month, month and day of week. They use your computer's time zone unless you add `--tz Europe/Berlin`.
+
+## Good to know
+
+- **Pi must be open.** A time that passed while it was closed fires once when you open the session again.
+- **Schedules belong to one session.** Come back to it with `pi -c` or `/resume`.
+- **Each delivery is a turn** and uses model quota. Give repeating schedules a `--max` when the work has an end.
+- **Limits:** 20 schedules, delays from one minute to 366 days, prompts up to 8,000 characters.
+
+The exact rules for timing, delivery and storage is in the [reference](docs/reference.md).
