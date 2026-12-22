@@ -60,4 +60,4 @@ The five `cron` fields are minute, hour, day of month, month and day of week. Th
 - **Each delivery is a turn** and uses model quota. Give repeating schedules a `--max` when the work has an end.
 - **Limits:** 20 schedules, delays from one minute to 366 days, prompts up to 8,000 characters.
 
-The exact rules for timing, delivery and storage is in the [reference](docs/reference.md).
+The exact rules for timing, delivery and storage are in the [reference](docs/reference.md).
