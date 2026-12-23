@@ -163,6 +163,14 @@ export async function restoreDue(harness: Harness, taken: Schedule) {
       if (taken.dueAt !== undefined) schedule.dueAt = taken.dueAt;
       else delete schedule.dueAt;
       schedule.fires = Math.max(0, schedule.fires - 1);
+      // The next slot may have ended the timer while this take still counted towards the cap.
+      if (schedule.maxIterations === schedule.fires + 2) {
+        const timer = await tx.task(schedule.taskId as TaskId);
+        if (timer?.state.status === "terminal") {
+          schedule.nextAt = followingAt(schedule, timer.endedAt ?? schedule.nextAt)!;
+          schedule.taskId = await tx.createTask(Timer, { id: schedule.id }, { ownership: { kind: "conversation" }, conversationId: timer.conversationId, background: true });
+        }
+      }
     }
     // Only a last delivery leaves the list when taken; any other missing here was cancelled.
     else if (isLast(taken)) state.schedules.push({ ...taken, due: true, fires: Math.max(0, taken.fires - 1) });

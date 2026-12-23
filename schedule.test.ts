@@ -1214,3 +1214,19 @@ test("schedule tool is sequential, declares outputSchema with structuredContent,
     await ext.emit("session_shutdown", { reason: "quit" });
   }
 });
+
+test("a put-back across the final slot leaves the remaining capped delivery armed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-rearm-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await clocked(dir, 1_000_000);
+  t.after(() => store.harness.close(C));
+  await addSchedule(store.harness, "twice", store.clock.now + 60_000, { every: 60_000, maxIterations: 2 });
+  await store.later(110_000);
+  const first = (await takeDue(store.harness))!;
+  await store.later(10_000);
+  await restoreDue(store.harness, first);
+  assert.equal((await takeDue(store.harness))?.fires, 1);
+  await store.later(60_000);
+  assert.equal((await takeDue(store.harness))?.fires, 2);
+  assert.deepEqual((await store.harness.snapshot(Schedules, C))!.schedules, []);
+});

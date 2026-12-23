@@ -25,7 +25,7 @@ An expression that matches no date within eight years (`0 0 31 2 *`) is refused.
 
 ## Counting and cancelling
 
-`maxIterations` (`--max`) counts deliveries, so `[scheduled <id> 2/5]` starts the second of five; the schedule leaves the list after its last one. `cancelOn: "any"` (`--cancel-on any`) is for a one-shot reminder that is moot once the user writes: any user message other than a delivered schedule prompt cancels every such reminder of the session.
+`maxIterations` (`--max`) counts deliveries, so `[scheduled <id> 2/5]` starts the second of five; the schedule leaves the list after its last one. A send that Pi refuses does not count, even if the next slot passes before Pi retries. `cancelOn: "any"` (`--cancel-on any`) is for a one-shot reminder that is moot once the user writes: any user message other than a delivered schedule prompt cancels every such reminder of the session.
 
 ## Delivery, limits and storage
 
