@@ -31,7 +31,7 @@ An expression that matches no date within eight years (`0 0 31 2 *`) is refused.
 
 Durations run from 1m (60s) to 366d with units `s`, `m`, `h`, `d` (decimals such as `1.5h` are accepted). At most 20 schedules exist at once and a prompt is at most 8000 characters.
 
-A due prompt is sent once Pi is idle, so it never interrupts a run: a schedule made with `/schedule` goes in as a user message, one made by the model through the `schedule` tool as a custom `pi-schedule` message. Pi does not tell an extension when it refuses a send, so a prompt not seen starting within 15 seconds is put back and sending pauses until the next run ends.
+A due prompt waits for Pi to be idle, including when you run `/compact`. It never interrupts a run: a schedule made with `/schedule` goes in as a user message, one made by the model through the `schedule` tool as a custom `pi-schedule` message. Pi does not tell an extension when it refuses a send, so a prompt not seen starting within 15 seconds is put back and sending pauses until the next run ends.
 
 Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time; a lock left by a process that has exited is reclaimed on the next open.
 

@@ -201,17 +201,28 @@ export default function (pi: ExtensionAPI) {
     ctxRef?.ui.setStatus(STATUS, schedules.length ? `schedule ${schedules.length} · next ${next ? when(next) : "-"}` : undefined);
   }
 
+  // Manual compaction and tree navigation can end without an agent_settled event.
+  let idleRetry: ReturnType<typeof setTimeout> | undefined;
+  function checkIdle() {
+    if (ctxRef?.isIdle()) return true;
+    if (!idleRetry) {
+      idleRetry = setTimeout(() => { idleRetry = undefined; kick(); }, 250);
+      idleRetry.unref?.();
+    }
+    return false;
+  }
+
   function deliver(): Promise<void> {
     if (delivering) { rerun = true; return delivering; }
     delivering = (async () => {
       for (;;) {
         rerun = false;
         const gen = generation;
-        if (paused || unconfirmed || running || !open || !ctxRef?.isIdle()) return;
+        if (paused || unconfirmed || running || !open || !checkIdle()) return;
         const { harness } = await open;
         if (gen !== generation) return;
         const due = await takeDue(harness);
-        if (due && (gen !== generation || paused || unconfirmed || running || !open || !ctxRef?.isIdle())) {
+        if (due && (gen !== generation || paused || unconfirmed || running || !open || !checkIdle())) {
           await restoreDue(harness, due);
           return;
         }
@@ -310,6 +321,7 @@ export default function (pi: ExtensionAPI) {
   const closeActive = (ctx: ExtensionContext) => {
     if (!open) return;
     generation++;
+    clearTimeout(idleRetry); idleRetry = undefined;
     const prevOpen = open, prevKey = openKey!, prevStop = stopWatch, prevDelivering = delivering, lost = detach();
     stopWatch = undefined;
     open = undefined;
@@ -385,6 +397,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", async (event) => {
     // First, so a delivery or an open that is awaiting meanwhile sees the session gone.
     generation++;
+    clearTimeout(idleRetry); idleRetry = undefined;
     const prevOpen = open, prevKey = openKey, stop = stopWatch;
     open = undefined;
     openKey = undefined;

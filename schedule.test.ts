@@ -1230,3 +1230,18 @@ test("a put-back across the final slot leaves the remaining capped delivery arme
   assert.equal((await takeDue(store.harness))?.fires, 2);
   assert.deepEqual((await store.harness.snapshot(Schedules, C))!.schedules, []);
 });
+
+test("a reminder due during manual compaction starts when Pi returns to idle", async (t) => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.idle = false;
+  await ext.run("in 30m check");
+  await markDue((await shared()).harness);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(sent, []);
+  // Pi clears the manual compaction flag without an agent_settled event.
+  env.idle = true;
+  await until(() => sent.length === 1);
+  assert.equal(sent.length, 1);
+});
