@@ -152,9 +152,10 @@ function harnessFor(dir: string, session = crypto.randomUUID()) {
   const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), tools = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [], custom: { customType: string; content: string; options: any }[] = [];
   const notes: string[] = [];
   const env = { idle: true, send: (text: string) => { sent.push(text); }, sendMessage: (message: { customType: string; content: string }, options: any) => { custom.push({ ...message, options }); } };
-  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle };
-  const contextFor = (other: string) => ({ ...ctx, sessionManager: { getSessionDir: () => dir, getSessionId: () => other } });
-  return { env, sent, custom, statuses, notes, tools, ctx, contextFor, load: async () => {
+  const entries: any[] = [];
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session, getEntries: () => entries }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle };
+  const contextFor = (other: string) => ({ ...ctx, sessionManager: { getSessionDir: () => dir, getSessionId: () => other, getEntries: () => [] } });
+  return { env, sent, custom, statuses, notes, tools, ctx, entries, contextFor, load: async () => {
     const { default: extension } = await import("./index.ts");
     extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: (tool: any) => tools.set(tool.name, tool), sendUserMessage: (text: string) => env.send(text), sendMessage: (message: any, options: any) => env.sendMessage(message, options) } as any);
     return { emit: (name: string, event: any = {}, at: any = ctx) => handlers.get(name)!(event, at), run: (args: string) => commands.get("schedule").handler(args, ctx), tool: (params: object, at: any = ctx) => tools.get("schedule").execute("id", params, undefined, undefined, at) };
@@ -382,7 +383,7 @@ test("switching sessions closes the prior store and lock, clears paused state, a
     sendUserMessage: (text: string) => { if (failSend) throw new Error("send failed"); sent.push(text); },
   } as any);
   const ctxFor = (id: string) => ({
-    sessionManager: { getSessionDir: () => dir, getSessionId: () => id },
+    sessionManager: { getSessionDir: () => dir, getSessionId: () => id, getEntries: () => [] },
     ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} },
     isIdle: () => idle,
   });
@@ -1129,7 +1130,7 @@ test("in-flight cancel in one session does not collide with or suppress restore 
   const dirB = await mkdtemp(join(tmpdir(), "schedule-collide-b-"));
   const hA = harnessFor(dirA);
   const ctxB = hA.contextFor(crypto.randomUUID());
-  const ctxBDir = { ...ctxB, sessionManager: { getSessionDir: () => dirB, getSessionId: () => ctxB.sessionManager.getSessionId() } };
+  const ctxBDir = { ...ctxB, sessionManager: { ...ctxB.sessionManager, getSessionDir: () => dirB } };
   const ext = await hA.load();
   t.after(async () => {
     await ext.emit("session_shutdown", { reason: "quit" }, ctxBDir);
@@ -1244,4 +1245,42 @@ test("a reminder due during manual compaction starts when Pi returns to idle", a
   env.idle = true;
   await until(() => sent.length === 1);
   assert.equal(sent.length, 1);
+});
+
+test("crash recovery retries missing prompts but not deliveries already in the session", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-crash-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const session = harnessFor(dir);
+  session.env.idle = false;
+  const registry = createRegistry();
+  registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+  const path = databasePath(session.ctx as any, "pi-schedule").path;
+  const crash = async (by?: "model", every?: number) => {
+    const harness = await Harness.open(await openNodeSqliteStorage(path), { models: createModels(), registry }, C);
+    try {
+      await addSchedule(harness, "reminder", Date.now() + 60_000, { by, every });
+      await markDue(harness);
+      const due = (await takeDue(harness))!;
+      return scheduledPrefix(due) + due.prompt;
+    } finally { await harness.close(C); }
+  };
+  const reopen = async () => {
+    const ext = await session.load();
+    try {
+      await ext.emit("session_start");
+      const list = (await ext.tool({ action: "list" })).structuredContent.schedules;
+      for (const item of list) await ext.run("cancel " + item.id);
+      return list;
+    } finally { await ext.emit("session_shutdown", { reason: "quit" }); }
+  };
+  await crash();
+  assert.deepEqual((await reopen()).map((item: Schedule) => [item.prompt, item.fires, item.due]), [["reminder", 0, true]]);
+  const text = await crash();
+  session.entries.push({ type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "text", text }] } });
+  assert.deepEqual(await reopen(), []);
+  session.entries.push({ type: "custom_message", customType: "pi-schedule", content: await crash("model"), timestamp: new Date().toISOString() });
+  assert.deepEqual(await reopen(), []);
+  // A repeating prompt has the same text each time: an earlier delivery does not stand for this one.
+  session.entries.push({ type: "message", timestamp: new Date(Date.now() - 60_000).toISOString(), message: { role: "user", content: await crash(undefined, 60_000) } });
+  assert.deepEqual((await reopen()).map((item: Schedule) => [item.prompt, item.fires, item.due]), [["reminder", 0, true]]);
 });

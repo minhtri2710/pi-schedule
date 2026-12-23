@@ -11,7 +11,11 @@ import { nextCronAt, parseCron } from "./cron.ts";
 export type Timing = { every?: number; cron?: string; tz?: string; maxIterations?: number; cancelOn?: "any" };
 /** `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's. */
 export type Schedule = Timing & { id: string; taskId: number; prompt: string; nextAt: number; fires: number; due: boolean; dueAt?: number; by?: "model" };
-export type ScheduleState = { schedules: Schedule[] } & Record<string, JsonValue>;
+/**
+ * `sent`: the delivery taken last, with when it was taken. It stays after its prompt started, since the session file gets
+ * the message only later; the next take replaces it, and the next open of the store settles it (`settleSent`).
+ */
+export type ScheduleState = { schedules: Schedule[]; sent?: Schedule & { takenAt: number } } & Record<string, JsonValue>;
 export const Schedules = defineDoc<ScheduleState>({ kind: "schedule.state", version: 1, scope: "session", initial: () => ({ schedules: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 32 });
 
 export const MIN_INTERVAL_MS = 60_000;
@@ -131,6 +135,7 @@ export async function removeSchedule(harness: Harness, id: string, by?: "model",
     const schedule = state.schedules.find((item) => item.id === id) ?? (inFlight?.id === id ? inFlight : undefined);
     if (schedule && by && schedule.by !== by) throw new Error("Schedule " + id + " was set by the user; only they can cancel it with /schedule cancel");
     state.schedules = state.schedules.filter((item) => item.id !== id);
+    if (state.sent?.id === id) delete state.sent;
     // Draft values do not outlive the commit.
     return schedule && { ...schedule };
   }, C);
@@ -149,15 +154,26 @@ export async function takeDue(harness: Harness): Promise<Schedule | undefined> {
     delete schedule.dueAt;
     schedule.fires += 1;
     taken.fires = schedule.fires;
+    state.sent = { ...taken, takenAt: Date.now() };
     if (isLast(schedule)) state.schedules = state.schedules.filter((item) => item.id !== schedule.id);
     return taken;
   }, C);
+}
+
+/** After a crash: puts back the delivery taken last unless `delivered` finds its prompt in the session. */
+export async function settleSent(harness: Harness, delivered: (sent: Schedule & { takenAt: number }) => boolean) {
+  const sent = (await harness.snapshot(Schedules, C))?.sent;
+  if (!sent) return;
+  if (delivered(sent)) return harness.commit(async (tx) => { delete (await tx.doc(Schedules)).sent; }, C);
+  const { takenAt: _takenAt, ...taken } = sent;
+  await restoreDue(harness, taken);
 }
 
 /** Puts back a schedule `takeDue` took whose prompt was not sent, due again, as if it had not been taken. */
 export async function restoreDue(harness: Harness, taken: Schedule) {
   await harness.commit(async (tx) => {
     const state = await tx.doc(Schedules), schedule = state.schedules.find((item) => item.id === taken.id);
+    if (state.sent?.id === taken.id) delete state.sent;
     if (schedule) {
       schedule.due = true;
       if (taken.dueAt !== undefined) schedule.dueAt = taken.dueAt;

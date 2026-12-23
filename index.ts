@@ -5,7 +5,7 @@ import { createModels, StringEnum, type JsonValue } from "@earendil-works/pi-ai"
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
-import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
+import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, settleSent, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
@@ -57,6 +57,10 @@ const ScheduleOutputSchema = Type.Object({
 });
 type ScheduleOutput = Static<typeof ScheduleOutputSchema>;
 const scheduleItem = ({ taskId: _taskId, dueAt: _dueAt, ...item }: Schedule): Static<typeof ScheduleItemSchema> => item;
+const messageText = (content: unknown) => typeof content === "string" ? content : Array.isArray(content) ? content.map((part: { type: string; text?: string }) => part.type === "text" ? part.text ?? "" : "").join("") : "";
+/** Whether `message` is the prompt of this delivery. A model-created one goes out as pi-schedule's custom message, a user's as a user message: only that message counts. */
+const isDelivery = (due: Schedule, message: { role: string; customType?: string; content?: unknown } | undefined) =>
+  message !== undefined && (due.by === "model" ? message.role === "custom" && message.customType === "pi-schedule" : message.role === "user") && messageText(message.content).startsWith(scheduledPrefix(due));
 const flattenStatus = (text: string) =>
   replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
@@ -144,6 +148,8 @@ export default function (pi: ExtensionAPI) {
   };
 
   async function openStore(ctx: ExtensionContext): Promise<Open> {
+    // Read before any await: a reload meanwhile makes the ctx stale, and the next instance shares this open.
+    const { sessionManager } = ctx;
     const store = await openSessionStore(ctx, "pi-schedule");
     let harness: Harness | undefined;
     const record = { reportTo: report } as Pick<Open, "reportTo">;
@@ -154,6 +160,7 @@ export default function (pi: ExtensionAPI) {
       harnessKeys.set(harness, `${storeKey(ctx)}#${++nextHarnessId}`);
       harness.resume();
       await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
+      await settleSent(harness, (sent) => sessionManager.getEntries().some((entry) => Date.parse(entry.timestamp) >= sent.takenAt && isDelivery(sent, entry.type === "message" ? entry.message : entry.type === "custom_message" ? { role: "custom", customType: entry.customType, content: entry.content } : undefined)));
       return Object.assign(record, { harness, release: store.releaseLock });
     } catch (error) {
       await (harness ? harness.close(C) : store.storage.close(C)).catch(() => {});
@@ -372,11 +379,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_start", (event) => {
     const { message } = event;
     if (message.role !== "user" && message.role !== "custom") return;
-    const text = typeof message.content === "string" ? message.content : (message.content as { type: string; text?: string }[]).map((part) => part.type === "text" ? part.text ?? "" : "").join("");
-    // A model-created prompt goes out as pi-schedule's custom message, a user's as a user message: only that message confirms it.
-    const confirmed = unconfirmed !== undefined && (unconfirmed.due.by === "model" ? message.role === "custom" && message.customType === "pi-schedule" : message.role === "user") && text.startsWith(scheduledPrefix(unconfirmed.due));
-    if (confirmed) detach();
-    else if (message.role === "user" && open && !isScheduledText(text)) cancelOnMessage(generation).catch(report);
+    if (unconfirmed && isDelivery(unconfirmed.due, message)) detach();
+    else if (message.role === "user" && open && !isScheduledText(messageText(message.content))) cancelOnMessage(generation).catch(report);
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {

@@ -33,6 +33,8 @@ Durations run from 1m (60s) to 366d with units `s`, `m`, `h`, `d` (decimals such
 
 A due prompt waits for Pi to be idle, including when you run `/compact`. It never interrupts a run: a schedule made with `/schedule` goes in as a user message, one made by the model through the `schedule` tool as a custom `pi-schedule` message. Pi does not tell an extension when it refuses a send, so a prompt not seen starting within 15 seconds is put back and sending pauses until the next run ends.
 
+If Pi crashes after sending a prompt but before the session file has it, the prompt is sent again when you reopen the session. One that is already in the session is not.
+
 Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time; a lock left by a process that has exited is reclaimed on the next open.
 
 A `/reload` keeps the store and its lock open for the reloaded instance; when no instance takes them over within 5 seconds (the reload disabled pi-schedule), they are closed.
