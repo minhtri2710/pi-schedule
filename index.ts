@@ -5,7 +5,24 @@ import { createModels, StringEnum, type JsonValue } from "@earendil-works/pi-ai"
 import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
-import { addSchedule, DURATION_RANGE, isScheduledText, MAX_PROMPT_CHARS, MAX_SCHEDULES, MIN_INTERVAL_MS, planSchedule, removeSchedule, restoreDue, Schedules, scheduledPrefix, settleSent, takeDue, Timer, type Schedule, type ScheduleRequest } from "./schedule.ts";
+import {
+  addSchedule,
+  DURATION_RANGE,
+  isScheduledText,
+  MAX_PROMPT_CHARS,
+  MAX_SCHEDULES,
+  MIN_INTERVAL_MS,
+  planSchedule,
+  removeSchedule,
+  restoreDue,
+  Schedules,
+  scheduledPrefix,
+  settleSent,
+  takeDue,
+  Timer,
+  type Schedule,
+  type ScheduleRequest
+} from "./schedule.ts";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
@@ -13,7 +30,14 @@ import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/s
 // `reportTo`: where the store's reports go. A reload keeps this record for the next instance, which points it at its own `report`.
 type Open = { harness: Harness; release: () => Promise<void>; reportTo: (error: unknown) => void };
 /** Codemode reaches these tools as one deferred namespace: the prompt lists a line for it, and api() shows the tools with their guidelines. */
-const TOOL_EXPOSURE = { exposure: "deferred" as const, namespace: { name: "schedule", description: "Durable reminder prompts for this session: once (in), every interval or cron; list or cancel them.", instructions: "Each repeat costs a turn, so use every and cron sparingly. api(\"schedule\") has the whole documentation." } };
+const TOOL_EXPOSURE = {
+  exposure: "deferred" as const,
+  namespace: {
+    name: "schedule",
+    description: "Durable reminder prompts for this session: once (in), every interval or cron; list or cancel them.",
+    instructions: "Each repeat costs a turn, so use every and cron sparingly. api(\"schedule\") has the whole documentation."
+  }
+};
 const STATUS = "pi-schedule";
 // A reload replaces this module but keeps the process, its lock, and the open harness; the next instance reuses them.
 const opened = () => processState("pi-schedule.open", () => new Map<string, Promise<Open>>());
@@ -28,7 +52,11 @@ const ScheduleSchema = Type.Object({
   action: stringEnum(["create", "list", "cancel"] as const),
   in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
   every: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at this interval, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
-  cron: Type.Optional(Type.String({ description: "create: send the prompt repeatedly at the times of a five-field cron expression (minute hour day-of-month month day-of-week; *, */n, a-b, lists), e.g. 0 9 * * 1-5; may start with CRON_TZ=<IANA zone>" })),
+  cron: Type.Optional(
+    Type.String({
+      description:
+        "create: send the prompt repeatedly at the times of a five-field cron expression (minute hour day-of-month month day-of-week; *, */n, a-b, lists), e.g. 0 9 * * 1-5; may start with CRON_TZ=<IANA zone>"
+    })),
   tz: Type.Optional(Type.String({ description: "create with cron: the IANA time zone its fields are read in, e.g. Europe/Berlin; the host's zone when omitted" })),
   maxIterations: Type.Optional(Type.Integer({ minimum: 1, description: "create with every or cron: stop after this many deliveries" })),
   cancelOn: Type.Optional(Type.Literal("any", { description: "create with in: cancel the reminder when any message from the user arrives before it is due" })),
@@ -64,8 +92,15 @@ const isDelivery = (due: Schedule, message: { role: string; customType?: string;
 const flattenStatus = (text: string) =>
   replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
-const describe = (item: Schedule) => `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}` : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "")}`;
-const COMMAND_USAGE = "Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt> · /schedule list · /schedule cancel <id> (durations " + DURATION_RANGE + ", e.g. 30m, 2h, 1d)";
+const describe = (item: Schedule) =>
+  `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}`
+    : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "")}`;
+const COMMAND_USAGE =
+  ("Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule" +
+    " cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt> · /schedule list ·" +
+    " /schedule cancel <id> (durations ") +
+  DURATION_RANGE +
+  ", e.g. 30m, 2h, 1d)";
 
 /**
  * Reads /schedule's arguments. The prompt is what follows the verb, its timing and its options, with its own spacing and
@@ -160,7 +195,19 @@ export default function (pi: ExtensionAPI) {
       harnessKeys.set(harness, `${storeKey(ctx)}#${++nextHarnessId}`);
       harness.resume();
       await harness.commit(async (tx) => { await tx.doc(Schedules); }, C);
-      await settleSent(harness, (sent) => sessionManager.getEntries().some((entry) => Date.parse(entry.timestamp) >= sent.takenAt && isDelivery(sent, entry.type === "message" ? entry.message : entry.type === "custom_message" ? { role: "custom", customType: entry.customType, content: entry.content } : undefined)));
+      await settleSent(harness, (sent) =>
+        sessionManager
+          .getEntries()
+          .some((
+            entry) =>
+              Date.parse(entry.timestamp) >= sent.takenAt &&
+              isDelivery(
+                sent,
+                entry.type === "message"
+                  ? entry.message
+                  : entry.type === "custom_message"
+                    ? { role: "custom", customType: entry.customType, content: entry.content }
+                    : undefined)));
       return Object.assign(record, { harness, release: store.releaseLock });
     } catch (error) {
       await (harness ? harness.close(C) : store.storage.close(C)).catch(() => {});
@@ -237,7 +284,16 @@ export default function (pi: ExtensionAPI) {
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
-          const sent = { harness, due, timer: setTimeout(() => { if (unconfirmed !== sent) return; paused = true; report(new Error(`pi-schedule: ${due.id} was not seen starting; it is put back until the next run.`)); putBack().catch(report); }, CONFIRM_MS) };
+          const sent = {
+            harness,
+            due,
+            timer: setTimeout(() => {
+              if (unconfirmed !== sent) return;
+              paused = true;
+              report(new Error(`pi-schedule: ${due.id} was not seen starting; it is put back until the next run.`));
+              putBack().catch(report);
+            }, CONFIRM_MS)
+          };
           sent.timer.unref?.();
           unconfirmed = sent;
           // A model-created prompt is not the user's words: it goes in as a custom message, which pi-guards does not take for what the user asked.
@@ -435,7 +491,16 @@ export default function (pi: ExtensionAPI) {
     name: "schedule",
     label: "Schedule",
     executionMode: "sequential",
-    description: "Durable reminders for this session: create one that sends you a prompt once (in), repeatedly at an interval (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a message once Pi is idle (at most " + MAX_SCHEDULES + " schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and the user can cancel them with /schedule.",
+    description:
+      ("Durable reminders for this session: create one that sends you a prompt once (in), repeatedly at an interval" +
+        " (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one" +
+        " (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule" +
+        " after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a" +
+        " message once Pi is idle (at most ") +
+      MAX_SCHEDULES +
+      (" schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations" +
+        " when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and" +
+        " the user can cancel them with /schedule."),
     promptSnippet: "Schedule a reminder prompt for later, or list or cancel schedules",
     parameters: ScheduleSchema,
     outputSchema: ScheduleOutputSchema,

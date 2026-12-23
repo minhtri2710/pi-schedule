@@ -119,7 +119,19 @@ export async function addSchedule(harness: Harness, prompt: string, firstAt: num
     const state = await tx.doc(Schedules);
     if (state.schedules.length >= MAX_SCHEDULES) throw new Error(`At most ${MAX_SCHEDULES} schedules are allowed; cancel one first`);
     const taskId = await tx.createTask(Timer, { id }, { ownership: { kind: "conversation" }, conversationId: root.id, background: true });
-    state.schedules.push({ id, taskId, prompt, ...(every ? { every } : {}), ...(cron ? { cron, tz } : {}), ...(maxIterations !== undefined ? { maxIterations } : {}), ...(cancelOn ? { cancelOn } : {}), ...(by ? { by } : {}), nextAt: firstAt, fires: 0, due: false });
+    state.schedules.push({
+      id,
+      taskId,
+      prompt,
+      ...(every ? { every } : {}),
+      ...(cron ? { cron, tz } : {}),
+      ...(maxIterations !== undefined ? { maxIterations } : {}),
+      ...(cancelOn ? { cancelOn } : {}),
+      ...(by ? { by } : {}),
+      nextAt: firstAt,
+      fires: 0,
+      due: false
+    });
   }, C);
   return id;
 }
