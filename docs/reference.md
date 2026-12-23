@@ -37,7 +37,7 @@ If Pi crashes after sending a prompt but before the session file has it, the pro
 
 Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep them firing. One process may own a session's schedules at a time; a lock left by a process that has exited is reclaimed on the next open.
 
-A `/reload` keeps the store and its lock open for the reloaded instance; when no instance takes them over within 5 seconds (the reload disabled pi-schedule), they are closed.
+A `/reload` keeps the store and its lock open for the reloaded instance; when no instance takes them over within a minute (the reload disabled pi-schedule), they are closed.
 
 Schedules are kept in a SQLite file next to the session.
 
