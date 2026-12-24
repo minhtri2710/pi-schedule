@@ -1384,3 +1384,66 @@ test("a message on another branch does not cancel a cancelOn any reminder that i
   for (let i = 0; i < 100 && (await left()).length > 1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(await left(), ["waiting one"]);
 });
+
+/** A due one-shot whose take has committed and not yet returned: it is in no list and not yet sent. */
+async function heldTake(args: string) {
+  const session = harnessFor("");
+  const ext = await session.load();
+  session.env.idle = false;
+  session.at("root", "launch");
+  await ext.run(args);
+  const open = await shared();
+  await markDue(open.harness);
+  const commit = open.harness.commit.bind(open.harness);
+  let release!: () => void, taken = false;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  open.harness.commit = async (...commitArgs: any[]) => {
+    const result = await (commit as any)(...commitArgs);
+    if (!taken && result?.prompt) { taken = true; await gate; }
+    return result;
+  };
+  session.env.idle = true;
+  await ext.emit("agent_settled");
+  await until(() => taken);
+  const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => item.prompt);
+  return { ...session, ext, open, left, release };
+}
+
+for (const where of ["on its branch", "after /tree left its branch"]) test("a cancel while the due one-shot is being taken removes it " + where, async (t) => {
+  const { sent, notes, at, ext, open, left, release } = await heldTake("in 30m standup");
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  if (where !== "on its branch") at("root", "other");
+  const id = (await open.harness.snapshot(Schedules, C) as any).sent.id;
+  const cancelled = ext.run("cancel " + id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  await cancelled;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(notes.includes("Cancelled " + id + "."), notes.join("\n"));
+  assert.deepEqual([sent, await left()], [[], []]);
+  assert.deepEqual(notes.filter((text) => /is due and waiting/.test(text)), []);
+});
+
+test("a repeating schedule cancelled while its due prompt is being taken is not sent", async (t) => {
+  const { sent, notes, ext, open, left, release } = await heldTake("every 1h standup");
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  const id = (await open.harness.snapshot(Schedules, C) as any).sent.id;
+  const cancelled = ext.run("cancel " + id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  await cancelled;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(notes.includes("Cancelled " + id + "."), notes.join("\n"));
+  assert.deepEqual([sent, await left()], [[], []]);
+});
+
+test("a message the user writes while a cancelOn any one-shot is being taken cancels it", async (t) => {
+  const { env, sent, ext, left, release } = await heldTake("in 30m --cancel-on any standup");
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.idle = false;
+  await ext.emit("message_start", { message: { role: "user", content: "hello" } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual([sent, await left()], [[], []]);
+});

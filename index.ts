@@ -163,6 +163,8 @@ export default function (pi: ExtensionAPI) {
   // The delivery in flight, and whether a trigger arrived during it: a delivery that sent nothing looks again.
   let delivering: Promise<void> | undefined;
   let rerun = false;
+  // The take in flight: until it returns, a one-shot it took is in no list and not yet unconfirmed, so a cancel finds it here.
+  let taking: { harness: Harness; due: Promise<Schedule | undefined> } | undefined;
   // Set when a send fails, so its restored schedule is not retried in a loop; the next settled agent retries.
   let paused = false;
   // A prompt sent but not yet seen starting. Pi rejects a send (no credentials, compaction) asynchronously and tells only
@@ -294,15 +296,19 @@ export default function (pi: ExtensionAPI) {
         const { harness } = await open;
         if (gen !== generation) return;
         const { sessionManager } = ctxRef!;
-        const due = await takeDue(harness, (item) => isHere(sessionManager, item));
+        const take = { harness, due: takeDue(harness, (item) => isHere(sessionManager, item)) };
+        taking = take;
+        let due: Schedule | undefined;
+        try { due = await take.due; }
+        finally { taking = undefined; }
         if (due && (gen !== generation || paused || unconfirmed || running || !open || !checkIdle())) {
-          await restoreDue(harness, due);
+          await restore({ harness, due });
           return;
         }
         if (gen !== generation) return;
-        // Checked again with no await before the send: /tree may have left the branch during the take.
-        if (due && !isHere(sessionManager, due)) {
-          await restoreDue(harness, due);
+        // Checked again with no await before the send: /tree may have left the branch during the take, or a cancel started.
+        if (due && (!isHere(sessionManager, due) || cancelling.has(cancelKey(harness, due.id)))) {
+          await restore({ harness, due });
           continue;
         }
         // One prompt per idle turn: the turn it starts settles and delivers the next.
@@ -326,7 +332,7 @@ export default function (pi: ExtensionAPI) {
             if (due.by === "model") pi.sendMessage({ customType: "pi-schedule", content: text, display: true }, { deliverAs: "followUp", triggerTurn: true });
             else pi.sendUserMessage(text, { deliverAs: "followUp" });
           }
-          catch (error) { clearTimeout(sent.timer); unconfirmed = undefined; paused = true; await restoreDue(harness, due); throw error; }
+          catch (error) { clearTimeout(sent.timer); unconfirmed = undefined; paused = true; await restore({ harness, due }); throw error; }
           return;
         }
         if (!rerun) return;
@@ -359,9 +365,11 @@ export default function (pi: ExtensionAPI) {
     const pending = restored(harness, id);
     // Taken now: a put-back that detaches it meanwhile waits for this cancel instead of restoring it.
     const inFlight = unconfirmed?.harness === harness && unconfirmed.due.id === id ? unconfirmed : undefined;
+    const take = taking?.harness === harness ? taking.due : undefined;
     const run = (async () => {
       await pending;
-      const removed = await removeSchedule(harness, id, by, inFlight?.due);
+      const taken = await take?.catch(() => undefined);
+      const removed = await removeSchedule(harness, id, by, inFlight?.due ?? taken);
       if (inFlight && unconfirmed === inFlight) detach();
       return removed;
     })();
@@ -451,8 +459,11 @@ export default function (pi: ExtensionAPI) {
   const cancelOnMessage = async (gen: number) => {
     const current = await open?.catch(() => undefined);
     if (!current || gen !== generation) return;
-    const all = (await current.harness.snapshot(Schedules, C))?.schedules ?? [];
+    await restored(current.harness);
+    const listed = (await current.harness.snapshot(Schedules, C))?.schedules ?? [];
+    const taken = taking?.harness === current.harness ? await taking.due.catch(() => undefined) : undefined;
     if (gen !== generation) return;
+    const all = taken && !listed.some((item) => item.id === taken.id) ? [...listed, { ...taken, due: true }] : listed;
     // One already due and waiting for its branch was not overtaken by this message.
     const schedules = all.filter((item) => !isWaiting(ctxRef!.sessionManager, item));
     // A one-shot taken and sent but not yet seen starting is in no list; the user writing first cancels it too.
