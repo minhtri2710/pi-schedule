@@ -9,8 +9,11 @@ import { nextCronAt, parseCron } from "./cron.ts";
  * many deliveries. `cancelOn: "any"`: a one-shot that a message from the user, other than a scheduled prompt, cancels.
  */
 export type Timing = { every?: number; cron?: string; tz?: string; maxIterations?: number; cancelOn?: "any" };
-/** `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's. */
-export type Schedule = Timing & { id: string; taskId: number; prompt: string; nextAt: number; fires: number; due: boolean; dueAt?: number; by?: "model" };
+/**
+ * `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's.
+ * `anchor`: the session's leaf when the schedule was created; its prompt is sent only on a branch that still has it.
+ */
+export type Schedule = Timing & { id: string; taskId: number; prompt: string; nextAt: number; fires: number; due: boolean; dueAt?: number; by?: "model"; anchor?: string };
 /**
  * `sent`: the delivery taken last, with when it was taken. It stays after its prompt started, since the session file gets
  * the message only later; the next take replaces it, and the next open of the store settles it (`settleSent`).
@@ -109,8 +112,8 @@ export const Timer = defineTask<{ id: string }, { phase: "sleep" } | { phase: "f
   abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 });
 
-export async function addSchedule(harness: Harness, prompt: string, firstAt: number, options: Timing & { by?: "model" } = {}) {
-  const { every, cron, tz, maxIterations, cancelOn, by } = options;
+export async function addSchedule(harness: Harness, prompt: string, firstAt: number, options: Timing & { by?: "model"; anchor?: string | null } = {}) {
+  const { every, cron, tz, maxIterations, cancelOn, by, anchor } = options;
   if (prompt.length > MAX_PROMPT_CHARS) throw new Error(`Schedule prompt exceeds ${MAX_PROMPT_CHARS} characters`);
   const id = crypto.randomUUID().slice(0, 8);
   // Tasks live in a conversation; the root one holds every timer.
@@ -128,6 +131,7 @@ export async function addSchedule(harness: Harness, prompt: string, firstAt: num
       ...(maxIterations !== undefined ? { maxIterations } : {}),
       ...(cancelOn ? { cancelOn } : {}),
       ...(by ? { by } : {}),
+      ...(anchor ? { anchor } : {}),
       nextAt: firstAt,
       fires: 0,
       due: false
@@ -155,11 +159,11 @@ export async function removeSchedule(harness: Harness, id: string, by?: "model",
   return removed;
 }
 
-/** Takes the oldest due schedule and counts the fire; a schedule taken for the last time leaves the list. */
-export async function takeDue(harness: Harness): Promise<Schedule | undefined> {
+/** Takes the oldest due schedule `ready` accepts and counts the fire; a schedule taken for the last time leaves the list. */
+export async function takeDue(harness: Harness, ready: (schedule: Schedule) => boolean = () => true): Promise<Schedule | undefined> {
   return harness.commit(async (tx) => {
     const state = await tx.doc(Schedules);
-    const schedule = state.schedules.filter((item) => item.due).sort((a, b) => (a.dueAt ?? a.nextAt) - (b.dueAt ?? b.nextAt))[0];
+    const schedule = state.schedules.filter((item) => item.due && ready(item)).sort((a, b) => (a.dueAt ?? a.nextAt) - (b.dueAt ?? b.nextAt))[0];
     if (!schedule) return undefined;
     const taken = { ...schedule };
     schedule.due = false;

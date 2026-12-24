@@ -23,6 +23,7 @@ import {
   type Schedule,
   type ScheduleRequest
 } from "./schedule.ts";
+import { onBranch } from "@minhtri2710/pi-durable-shared/on-branch";
 import { processState } from "@minhtri2710/pi-durable-shared/process-state";
 import { RELOAD_GRACE_MS } from "@minhtri2710/pi-durable-shared/reload-grace";
 import { databasePath, openSessionStore } from "@minhtri2710/pi-durable-shared/session-store";
@@ -75,6 +76,7 @@ const ScheduleItemSchema = Type.Object({
   maxIterations: Type.Optional(Type.Integer()),
   cancelOn: Type.Optional(Type.Literal("any")),
   by: Type.Optional(Type.Literal("model")),
+  waiting: Type.Optional(Type.Literal(true, { description: "due, and held until the session returns to the branch it was set on" })),
 });
 const ScheduleOutputSchema = Type.Object({
   action: stringEnum(["create", "list", "cancel"] as const),
@@ -84,7 +86,10 @@ const ScheduleOutputSchema = Type.Object({
   truncated: Type.Optional(Type.Boolean()),
 });
 type ScheduleOutput = Static<typeof ScheduleOutputSchema>;
-const scheduleItem = ({ taskId: _taskId, dueAt: _dueAt, ...item }: Schedule): Static<typeof ScheduleItemSchema> => item;
+const scheduleItem = ({ taskId: _taskId, dueAt: _dueAt, anchor: _anchor, ...item }: Schedule): Static<typeof ScheduleItemSchema> => item;
+/** Whether the session is on the branch `item` was set on: only there is its prompt sent. */
+const isHere = (sessionManager: ExtensionContext["sessionManager"], item: Schedule) => onBranch(sessionManager, item.anchor ?? null);
+const isWaiting = (sessionManager: ExtensionContext["sessionManager"], item: Schedule) => item.due && !isHere(sessionManager, item);
 const messageText = (content: unknown) => typeof content === "string" ? content : Array.isArray(content) ? content.map((part: { type: string; text?: string }) => part.type === "text" ? part.text ?? "" : "").join("") : "";
 /** Whether `message` is the prompt of this delivery. A model-created one goes out as pi-schedule's custom message, a user's as a user message: only that message counts. */
 const isDelivery = (due: Schedule, message: { role: string; customType?: string; content?: unknown } | undefined) =>
@@ -92,9 +97,10 @@ const isDelivery = (due: Schedule, message: { role: string; customType?: string;
 const flattenStatus = (text: string) =>
   replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
-const describe = (item: Schedule) =>
+const printable = (text: string) => text.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "");
+const describe = (item: Schedule, waiting: boolean) =>
   `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}`
-    : ""}${item.cancelOn ? " · cancelled by any message" : ""}${item.due ? " · due" : ""}\n  ${item.prompt.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "")}`;
+    : ""}${item.cancelOn ? " · cancelled by any message" : ""}${waiting ? " · due, waiting on another branch" : item.due ? " · due" : ""}\n  ${printable(item.prompt)}`;
 const COMMAND_USAGE =
   ("Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule" +
     " cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt> · /schedule list ·" +
@@ -248,11 +254,23 @@ export default function (pi: ExtensionAPI) {
     return current;
   }
 
+  // Due schedules the user has already been told are waiting, so each is announced once.
+  const announced = new Set<string>();
   function status(schedules: readonly Schedule[]) {
-    const next = schedules.reduce<number | undefined>((min, item) => min === undefined || item.nextAt < min ? item.nextAt : min, undefined);
+    if (!ctxRef) return;
+    const { sessionManager, ui } = ctxRef;
+    const waiting = new Set(schedules.filter((item) => isWaiting(sessionManager, item)));
+    for (const id of announced) if (!schedules.some((item) => item.id === id && item.due)) announced.delete(id);
+    for (const item of waiting) {
+      if (announced.has(item.id)) continue;
+      announced.add(item.id);
+      const name = flattenStatus(item.prompt).slice(0, 80);
+      ui.notify(`Schedule ${item.id} (${name}) is due and waiting: it was set on another branch. Return there with /tree to receive it, or drop it with /schedule cancel ${item.id}.`, "info");
+    }
+    const next = schedules.reduce<number | undefined>((min, item) => waiting.has(item) || (min !== undefined && min <= item.nextAt) ? min : item.nextAt, undefined);
     // A failure shown in the status bar stays until the next settled agent.
     if (paused) return;
-    ctxRef?.ui.setStatus(STATUS, schedules.length ? `schedule ${schedules.length} · next ${next ? when(next) : "-"}` : undefined);
+    ui.setStatus(STATUS, schedules.length ? `schedule ${schedules.length} · next ${next ? when(next) : "-"}${waiting.size ? ` · ${waiting.size} waiting on another branch` : ""}` : undefined);
   }
 
   // Manual compaction and tree navigation can end without an agent_settled event.
@@ -275,12 +293,18 @@ export default function (pi: ExtensionAPI) {
         if (paused || unconfirmed || running || !open || !checkIdle()) return;
         const { harness } = await open;
         if (gen !== generation) return;
-        const due = await takeDue(harness);
+        const { sessionManager } = ctxRef!;
+        const due = await takeDue(harness, (item) => isHere(sessionManager, item));
         if (due && (gen !== generation || paused || unconfirmed || running || !open || !checkIdle())) {
           await restoreDue(harness, due);
           return;
         }
         if (gen !== generation) return;
+        // Checked again with no await before the send: /tree may have left the branch during the take.
+        if (due && !isHere(sessionManager, due)) {
+          await restoreDue(harness, due);
+          continue;
+        }
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
@@ -427,7 +451,10 @@ export default function (pi: ExtensionAPI) {
   const cancelOnMessage = async (gen: number) => {
     const current = await open?.catch(() => undefined);
     if (!current || gen !== generation) return;
-    const schedules = (await current.harness.snapshot(Schedules, C))?.schedules ?? [];
+    const all = (await current.harness.snapshot(Schedules, C))?.schedules ?? [];
+    if (gen !== generation) return;
+    // One already due and waiting for its branch was not overtaken by this message.
+    const schedules = all.filter((item) => !isWaiting(ctxRef!.sessionManager, item));
     // A one-shot taken and sent but not yet seen starting is in no list; the user writing first cancels it too.
     const inFlight = unconfirmed?.harness === current.harness && unconfirmed.due.cancelOn === "any" ? [unconfirmed.due.id] : [];
     for (const id of [...schedules.filter((item) => item.cancelOn === "any").map((item) => item.id), ...inFlight]) if (gen === generation) await cancelSchedule(current.harness, id);
@@ -437,6 +464,16 @@ export default function (pi: ExtensionAPI) {
     if (message.role !== "user" && message.role !== "custom") return;
     if (unconfirmed && isDelivery(unconfirmed.due, message)) detach();
     else if (message.role === "user" && open && !isScheduledText(messageText(message.content))) cancelOnMessage(generation).catch(report);
+  });
+  // /tree can bring a waiting prompt's branch back, or leave one behind.
+  pi.on("session_tree", async (_event, ctx) => {
+    ctxRef = ctx;
+    const gen = generation;
+    const current = await open?.catch(() => undefined);
+    const saved = current ? await current.harness.snapshot(Schedules, C) : undefined;
+    if (gen !== generation) return;
+    if (saved) status(saved.schedules);
+    kick();
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
   pi.on("agent_settled", async () => {
@@ -496,7 +533,7 @@ export default function (pi: ExtensionAPI) {
         " (every) or at the times of a cron expression (cron, read in tz or a CRON_TZ= prefix), list them, or cancel one" +
         " (only a schedule you created; the user cancels theirs with /schedule). maxIterations ends a repeating schedule" +
         " after that many deliveries; cancelOn any drops a one-shot when the user writes first. A due prompt arrives as a" +
-        " message once Pi is idle (at most ") +
+        " message once Pi is idle and on the conversation branch the schedule was created on (at most ") +
       MAX_SCHEDULES +
       (" schedules at once), and each repeat costs a turn, so use every and cron sparingly, give them maxIterations" +
         " when the work has an end, and cancel them when they are no longer needed. Schedules show in the status bar and" +
@@ -506,6 +543,7 @@ export default function (pi: ExtensionAPI) {
     outputSchema: ScheduleOutputSchema,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       ctxRef = ctx;
+      const anchor = ctx.sessionManager.getLeafId();
       const { harness } = await ensure(ctx);
       const result = (value: string, details: Record<string, unknown>, structuredContent: ScheduleOutput) => ({
         content: [{ type: "text" as const, text: value }],
@@ -514,12 +552,13 @@ export default function (pi: ExtensionAPI) {
       });
       if (params.action === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
-        const raw = schedules.length ? schedules.map(describe).join("\n") : "No schedules.";
+        const items = schedules.map((item) => ({ item, waiting: isWaiting(ctx.sessionManager, item) }));
+        const raw = items.length ? items.map(({ item, waiting }) => describe(item, waiting)).join("\n") : "No schedules.";
         const out = truncateHead(raw);
         const listed = out.truncated
           ? `${out.content}\n\n[Output truncated: showing ${out.outputLines} of ${out.totalLines} lines (${formatSize(out.outputBytes)} of ${formatSize(out.totalBytes)}).]`
           : out.content;
-        return result(listed, { schedules }, { action: "list", schedules: schedules.map(scheduleItem), truncated: out.truncated });
+        return result(listed, { schedules }, { action: "list", schedules: items.map(({ item, waiting }) => ({ ...scheduleItem(item), ...(waiting ? { waiting } : {}) })), truncated: out.truncated });
       }
       if (params.action === "cancel") {
         if (!params.id) throw new Error("cancel requires id");
@@ -529,7 +568,7 @@ export default function (pi: ExtensionAPI) {
       }
       const { firstAt, ...timing } = planSchedule(params, Date.now());
       if (!params.prompt?.trim()) throw new Error("create requires prompt");
-      const id = await addSchedule(harness, params.prompt.trim(), firstAt, { ...timing, by: "model" });
+      const id = await addSchedule(harness, params.prompt.trim(), firstAt, { ...timing, by: "model", anchor });
       const how = timing.cron ? `cron ${timing.cron} (${timing.tz})` : params.every !== undefined ? `every ${params.every}` : `in ${params.in}`;
       return result(`Scheduled ${id} ${how}${timing.maxIterations ? ` for ${timing.maxIterations} deliveries` : ""}; first at ${when(firstAt)}.`, { id, firstAt }, { action: "create", id, firstAt });
     },
@@ -543,6 +582,7 @@ export default function (pi: ExtensionAPI) {
     },
     handler: async (args, ctx) => {
       ctxRef = ctx;
+      const anchor = ctx.sessionManager.getLeafId();
       const command = parseCommand(args);
       if (!command) return ctx.ui.notify(COMMAND_USAGE, "warning");
       let planned: ReturnType<typeof planSchedule> | undefined;
@@ -554,14 +594,14 @@ export default function (pi: ExtensionAPI) {
       const { harness } = await ensure(ctx);
       if (command.verb === "list") {
         const schedules = (await harness.snapshot(Schedules, C))?.schedules ?? [];
-        return ctx.ui.notify(schedules.length ? schedules.map(describe).join("\n") : "No schedules.", "info");
+        return ctx.ui.notify(schedules.length ? schedules.map((item) => describe(item, isWaiting(ctx.sessionManager, item))).join("\n") : "No schedules.", "info");
       }
       if (command.verb === "cancel") {
         const removed = await cancelSchedule(harness, command.id);
         return ctx.ui.notify(removed ? `Cancelled ${removed.id}.` : `No schedule ${command.id}.`, removed ? "info" : "warning");
       }
       const { firstAt, ...timing } = planned!;
-      const id = await addSchedule(harness, command.prompt, firstAt, timing);
+      const id = await addSchedule(harness, command.prompt, firstAt, { ...timing, anchor });
       const how = timing.cron ? `cron ${timing.cron} (${timing.tz})` : `${command.verb} ${command.timing}`;
       ctx.ui.notify(`Scheduled ${id} ${how}${timing.maxIterations ? ` for ${timing.maxIterations} deliveries` : ""}; first at ${when(firstAt)}.`, "info");
     },

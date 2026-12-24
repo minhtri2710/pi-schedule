@@ -100,7 +100,7 @@ test("a reload reuses the open store and lock; quitting releases the lock", asyn
   const { default: extension } = await import("./index.ts");
   const dir = await mkdtemp(join(tmpdir(), "schedule-ext-"));
   const notes: string[] = [];
-  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "session-1" }, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) }, isIdle: () => false };
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "session-1", getLeafId: () => null }, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) }, isIdle: () => false };
   const load = () => {
     const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>();
     extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: () => {}, sendUserMessage: () => {} } as any);
@@ -127,7 +127,7 @@ test("a reload that loads index.ts again finds the store and lock the old copy o
   const [older, newer] = await loadTwice<typeof import("./index.ts")>(new URL("./index.ts", import.meta.url).href);
   const dir = await mkdtemp(join(tmpdir(), "schedule-twice-"));
   const notes: string[] = [];
-  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "session-twice" }, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) }, isIdle: () => false };
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "session-twice", getLeafId: () => null }, ui: { setStatus: () => {}, notify: (text: string) => notes.push(text) }, isIdle: () => false };
   const load = (module: typeof import("./index.ts")) => {
     const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>();
     module.default({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: () => {}, sendUserMessage: () => {} } as any);
@@ -153,9 +153,13 @@ function harnessFor(dir: string, session = crypto.randomUUID()) {
   const notes: string[] = [];
   const env = { idle: true, send: (text: string) => { sent.push(text); }, sendMessage: (message: { customType: string; content: string }, options: any) => { custom.push({ ...message, options }); } };
   const entries: any[] = [];
-  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session, getEntries: () => entries }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle };
-  const contextFor = (other: string) => ({ ...ctx, sessionManager: { getSessionDir: () => dir, getSessionId: () => other, getEntries: () => [] } });
-  return { env, sent, custom, statuses, notes, tools, ctx, entries, contextFor, load: async () => {
+  // The session tree: the ids from the root to the current leaf, and every id the session has.
+  const tree = { branch: [] as string[], known: new Set<string>() };
+  const at = (...ids: string[]) => { tree.branch = ids; for (const id of ids) tree.known.add(id); };
+  const treeMethods = { getLeafId: () => tree.branch.at(-1) ?? null, getEntry: (id: string) => tree.known.has(id) ? { id } : undefined, getBranch: () => tree.branch.map((id) => ({ id })) };
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session, getEntries: () => entries, ...treeMethods }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle };
+  const contextFor = (other: string) => ({ ...ctx, sessionManager: { getSessionDir: () => dir, getSessionId: () => other, getEntries: () => [], ...treeMethods } });
+  return { env, sent, custom, statuses, notes, tools, ctx, entries, contextFor, at, load: async () => {
     const { default: extension } = await import("./index.ts");
     extension({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand: (name: string, command: any) => commands.set(name, command), registerTool: (tool: any) => tools.set(tool.name, tool), sendUserMessage: (text: string) => env.send(text), sendMessage: (message: any, options: any) => env.sendMessage(message, options) } as any);
     return { emit: (name: string, event: any = {}, at: any = ctx) => handlers.get(name)!(event, at), run: (args: string) => commands.get("schedule").handler(args, ctx), tool: (params: object, at: any = ctx) => tools.get("schedule").execute("id", params, undefined, undefined, at) };
@@ -383,7 +387,7 @@ test("switching sessions closes the prior store and lock, clears paused state, a
     sendUserMessage: (text: string) => { if (failSend) throw new Error("send failed"); sent.push(text); },
   } as any);
   const ctxFor = (id: string) => ({
-    sessionManager: { getSessionDir: () => dir, getSessionId: () => id, getEntries: () => [] },
+    sessionManager: { getSessionDir: () => dir, getSessionId: () => id, getEntries: () => [], getLeafId: () => null },
     ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} },
     isIdle: () => idle,
   });
@@ -1283,4 +1287,100 @@ test("crash recovery retries missing prompts but not deliveries already in the s
   // A repeating prompt has the same text each time: an earlier delivery does not stand for this one.
   session.entries.push({ type: "message", timestamp: new Date(Date.now() - 60_000).toISOString(), message: { role: "user", content: await crash(undefined, 60_000) } });
   assert.deepEqual((await reopen()).map((item: Schedule) => [item.prompt, item.fires, item.due]), [["reminder", 0, true]]);
+});
+
+test("takeDue passes over a schedule that is not ready, without holding back a later one", async () => {
+  const registry = createRegistry();
+  registry.install(defineExtension({ name: "schedule", tasks: [Timer] }));
+  const { MemoryStorage } = await import("@earendil-works/pi-durable");
+  const harness = await Harness.open(new MemoryStorage(), { models: createModels(), registry }, C);
+  try {
+    const held = await addSchedule(harness, "held", Date.now() + 3_600_000, { anchor: "a" });
+    const free = await addSchedule(harness, "free", Date.now() + 7_200_000);
+    await markDue(harness);
+    const ready = (item: Schedule) => item.anchor !== "a";
+    assert.equal((await takeDue(harness, ready))?.id, free);
+    assert.equal(await takeDue(harness, ready), undefined);
+    assert.deepEqual((await harness.snapshot(Schedules, C))!.schedules.map((item) => [item.id, item.due, item.fires]), [[held, true, 0]]);
+  } finally {
+    await harness.close(C);
+  }
+});
+
+test("a prompt due on another branch waits, is announced once, and goes out once when its branch is back", async (t) => {
+  const { env, sent, notes, statuses, at, load } = harnessFor("");
+  const ext = await load();
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.send = (text) => { sent.push(text); void ext.emit("message_start", { message: { role: "user", content: text } }); };
+  env.idle = false;
+  at("root", "launch");
+  await ext.run("every 1h poll the build");
+  const open = await shared();
+  at("root", "other");
+  env.idle = true;
+  await markDue(open.harness);
+  await ext.emit("session_tree");
+  await markDue(open.harness);
+  await ext.emit("agent_settled");
+  await until(() => statuses.some((text) => /waiting/.test(text ?? "")));
+  assert.deepEqual(sent, []);
+  const announced = () => notes.filter((text) => /is due and waiting/.test(text));
+  assert.equal(announced().length, 1);
+  assert.match(announced()[0], /poll the build.*\/tree.*\/schedule cancel/);
+  assert.match(statuses.at(-1)!, /1 waiting on another branch/);
+  const listed = await ext.tool({ action: "list" });
+  assert.match(listed.content[0].text, /due, waiting on another branch/);
+  assert.equal(listed.structuredContent.schedules[0].waiting, true);
+  assert.equal("anchor" in listed.structuredContent.schedules[0], false);
+  // Another branch that grew from the launch counts too.
+  at("root", "launch", "later");
+  await ext.emit("session_tree");
+  await until(() => sent.length > 0);
+  await ext.emit("agent_settled");
+  await ext.emit("session_tree");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch((await ext.tool({ action: "list" })).content[0].text, /due/);
+});
+
+test("a /tree away while the due schedule is being taken puts it back instead of sending it", async (t) => {
+  const { env, custom, at, load } = harnessFor("");
+  const ext = await load();
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.idle = false;
+  at("root", "launch");
+  await ext.tool({ action: "create", in: "30m", prompt: "model reminder" });
+  const open = await shared();
+  await markDue(open.harness);
+  const commit = open.harness.commit.bind(open.harness);
+  let taken = false;
+  open.harness.commit = async (...args: any[]) => {
+    const result = await (commit as any)(...args);
+    if (!taken && result?.prompt) { taken = true; at("root"); }
+    return result;
+  };
+  env.idle = true;
+  await ext.emit("agent_settled");
+  await until(() => taken);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  open.harness.commit = commit;
+  assert.deepEqual(custom, []);
+  assert.deepEqual((await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.due, item.fires]), [[true, 0]]);
+});
+
+test("a message on another branch does not cancel a cancelOn any reminder that is already waiting", async (t) => {
+  const { env, at, load } = harnessFor("");
+  const ext = await load();
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.idle = false;
+  at("root", "launch");
+  await ext.run("in 30m --cancel-on any waiting one");
+  const open = await shared();
+  await markDue(open.harness);
+  at("root", "other");
+  await ext.run("in 30m --cancel-on any not yet due");
+  await ext.emit("message_start", { message: { role: "user", content: "hello" } });
+  const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => item.prompt);
+  for (let i = 0; i < 100 && (await left()).length > 1; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(await left(), ["waiting one"]);
 });
