@@ -1424,6 +1424,22 @@ for (const where of ["on its branch", "after /tree left its branch"]) test("a ca
   assert.deepEqual(notes.filter((text) => /is due and waiting/.test(text)), []);
 });
 
+test("a refused cancel does not undo a cancel already made while the prompt is being taken", async (t) => {
+  const { sent, notes, at, ext, open, left, release } = await heldTake("in 30m standup");
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  at("root", "other");
+  const id = (await open.harness.snapshot(Schedules, C) as any).sent.id;
+  const cancelled = ext.run("cancel " + id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const refused = assert.rejects(ext.tool({ action: "cancel", id }), /set by the user/);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  release();
+  await Promise.all([cancelled, refused]);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(notes.includes("Cancelled " + id + "."), notes.join("\n"));
+  assert.deepEqual([sent, await left()], [[], []]);
+});
+
 test("a repeating schedule cancelled while its due prompt is being taken is not sent", async (t) => {
   const { sent, notes, ext, open, left, release } = await heldTake("every 1h standup");
   t.after(() => ext.emit("session_shutdown", { reason: "quit" }));

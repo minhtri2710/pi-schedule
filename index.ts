@@ -342,8 +342,8 @@ export default function (pi: ExtensionAPI) {
   }
   // Detaches the unconfirmed prompt at once, so a session switch cannot hand it to the next session's delivery.
   const detach = () => { const lost = unconfirmed; unconfirmed = undefined; if (lost) clearTimeout(lost.timer); return lost; };
-  // Put-backs and cancels in flight, by schedule id. A put-back waits for a cancel of its schedule that started first and
-  // skips the restore if the cancel removed it; a cancel waits for a put-back that started first, then removes what it restored.
+  // Put-backs and cancels in flight, by schedule id. A put-back waits for the cancels of its schedule that started first and
+  // skips the restore if one of them removed it; a cancel waits for a put-back that started first, then removes what it restored.
   // A close waits for every put-back of its harness, so a detached one-shot is written back before the store closes.
   const restoring = new Set<{ harness: Harness; id: string; done: Promise<void> }>();
   const cancelling = new Map<string, Promise<Schedule | undefined>>();
@@ -352,7 +352,7 @@ export default function (pi: ExtensionAPI) {
     const cancel = cancelling.get(cancelKey(lost.harness, lost.due.id));
     const entry = { harness: lost.harness, id: lost.due.id, done: Promise.resolve() };
     entry.done = (async () => {
-      if (cancel && await cancel.catch(() => undefined)) return;
+      if (cancel && await cancel) return;
       await restoreDue(lost.harness, lost.due);
     })().finally(() => { restoring.delete(entry); });
     restoring.add(entry);
@@ -374,9 +374,12 @@ export default function (pi: ExtensionAPI) {
       return removed;
     })();
     const key = cancelKey(harness, id);
-    const tracked: Promise<Schedule | undefined> = run.finally(() => { if (cancelling.get(key) === tracked) cancelling.delete(key); });
+    // Kept with the earlier cancels of this schedule: a refused one must not hide one that removed it.
+    const tracked: Promise<Schedule | undefined> = Promise.all([cancelling.get(key), run.catch(() => undefined)])
+      .then(([earlier, removed]) => earlier ?? removed)
+      .finally(() => { if (cancelling.get(key) === tracked) cancelling.delete(key); });
     cancelling.set(key, tracked);
-    return tracked;
+    return run;
   };
   const report = (error: unknown) => ctxRef?.ui.setStatus(STATUS, flattenStatus(error instanceof Error ? error.message : String(error)));
   const kick = () => { deliver().catch(report); };
