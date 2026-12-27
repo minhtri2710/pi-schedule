@@ -169,7 +169,7 @@ export default function (pi: ExtensionAPI) {
   let paused = false;
   // A prompt sent but not yet seen starting. Pi rejects a send (no credentials, compaction) asynchronously and tells only
   // the user, so a prompt still unseen when the agent settles or the session ends is put back.
-  // Pi gives the extension no sign of that rejection, so the wait is bounded: once Pi has been idle for CONFIRM_MS the prompt is put back and sending pauses until the next settled agent.
+  // Pi gives the extension no sign of that rejection, so the wait is bounded: every CONFIRM_MS the timer looks whether Pi is idle, and if it is, the prompt is put back and sending pauses until the next settled agent.
   let unconfirmed: { harness: Harness; due: Schedule; timer: ReturnType<typeof setTimeout> } | undefined;
   // The prompt put back last: slow input hooks or auth can still start it while Pi reads as idle, and it is then taken again.
   // shortcut: if another run settles first, it is sent twice; upgrade when Pi reports a rejected send to the extension.
