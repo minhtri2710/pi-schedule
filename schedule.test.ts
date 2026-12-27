@@ -1463,3 +1463,34 @@ test("a message the user writes while a cancelOn any one-shot is being taken can
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual([sent, await left()], [[], []]);
 });
+
+// Pi still holds the prompt past the confirmation wait: queued behind a turn (busy), or in slow input hooks or auth (idle).
+for (const [name, busy] of [["queued behind a long turn", true], ["slow to start", false]] as const) test("a prompt " + name + " is delivered once", async (t) => {
+  const { env, sent, statuses, load } = harnessFor("");
+  const ext = await load();
+  t.after(async () => { t.mock.timers.reset(); await ext.emit("session_shutdown", { reason: "quit" }); });
+  env.idle = false;
+  await ext.run("in 30m standup");
+  const open = await shared();
+  const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due, item.fires]);
+  const turns = async () => { for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  env.idle = true;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await markDue(open.harness);
+  ext.emit("agent_settled");
+  for (let i = 0; i < 200 && !sent.length; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  env.idle = !busy;
+  t.mock.timers.tick(15_000);
+  await turns();
+  if (busy) assert.ok(statuses.every((text) => !/not seen starting/.test(text ?? "")), "Pi is working: nothing is wrong yet");
+  t.mock.timers.reset();
+  env.idle = false;
+  await ext.emit("agent_start");
+  await ext.emit("message_start", { message: { role: "user", content: sent[0] } });
+  env.idle = true;
+  await ext.emit("agent_settled");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await left(), []);
+});

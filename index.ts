@@ -169,9 +169,11 @@ export default function (pi: ExtensionAPI) {
   let paused = false;
   // A prompt sent but not yet seen starting. Pi rejects a send (no credentials, compaction) asynchronously and tells only
   // the user, so a prompt still unseen when the agent settles or the session ends is put back.
-  // Pi gives the extension no sign of that rejection, so the wait is bounded: past CONFIRM_MS the prompt is put back and sending pauses until the next settled agent.
-  // shortcut: a start later than CONFIRM_MS is delivered twice; upgrade when Pi reports a rejected send to the extension.
+  // Pi gives the extension no sign of that rejection, so the wait is bounded: once Pi has been idle for CONFIRM_MS the prompt is put back and sending pauses until the next settled agent.
   let unconfirmed: { harness: Harness; due: Schedule; timer: ReturnType<typeof setTimeout> } | undefined;
+  // The prompt put back last: slow input hooks or auth can still start it while Pi reads as idle, and it is then taken again.
+  // shortcut: if another run settles first, it is sent twice; upgrade when Pi reports a rejected send to the extension.
+  let late: { harness: Harness; due: Schedule } | undefined;
   // A run is active from agent_start until our agent_settled handler: Pi reports idle while earlier handlers of that event still await, and a prompt sent then is deferred, not started.
   let running = false;
 
@@ -314,18 +316,18 @@ export default function (pi: ExtensionAPI) {
         // One prompt per idle turn: the turn it starts settles and delivers the next.
         if (due) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
-          const sent = {
-            harness,
-            due,
-            timer: setTimeout(() => {
-              if (unconfirmed !== sent) return;
-              paused = true;
-              report(new Error(`pi-schedule: ${due.id} was not seen starting; it is put back until the next run.`));
-              putBack().catch(report);
-            }, CONFIRM_MS)
+          const expire = () => {
+            if (unconfirmed !== sent) return;
+            // Pi is working: the prompt may be queued behind a turn or starting.
+            if (!ctxRef?.isIdle()) { sent.timer = setTimeout(expire, CONFIRM_MS); sent.timer.unref?.(); return; }
+            paused = true;
+            report(new Error(`pi-schedule: ${due.id} was not seen starting; it is put back until the next run.`));
+            putBack().catch(report);
           };
+          const sent = { harness, due, timer: setTimeout(expire, CONFIRM_MS) };
           sent.timer.unref?.();
           unconfirmed = sent;
+          late = undefined;
           // A model-created prompt is not the user's words: it goes in as a custom message, which pi-guards does not take for what the user asked.
           try {
             const text = scheduledPrefix(due) + due.prompt;
@@ -359,7 +361,7 @@ export default function (pi: ExtensionAPI) {
     return entry.done;
   };
   const restored = (harness: Harness, id?: string) => Promise.allSettled([...restoring].filter((item) => item.harness === harness && (id === undefined || item.id === id)).map((item) => item.done));
-  const putBack = () => restore(detach());
+  const putBack = () => { const lost = detach(); late = lost ?? late; return restore(lost); };
   // A one-shot that was taken and not yet confirmed is in no list: cancelling it must also stop its being put back.
   const cancelSchedule = (harness: Harness, id: string, by?: "model") => {
     const pending = restored(harness, id);
@@ -425,6 +427,7 @@ export default function (pi: ExtensionAPI) {
     open = undefined;
     openKey = undefined;
     paused = false;
+    late = undefined;
     ctx.ui.setStatus(STATUS, undefined);
     const done = closeSession(prevOpen, prevKey, prevStop, () => prevDelivering, lost).catch(() => {}).finally(() => { pendingCloses.delete(done); });
     pendingCloses.add(done);
@@ -473,10 +476,20 @@ export default function (pi: ExtensionAPI) {
     const inFlight = unconfirmed?.harness === current.harness && unconfirmed.due.cancelOn === "any" ? [unconfirmed.due.id] : [];
     for (const id of [...schedules.filter((item) => item.cancelOn === "any").map((item) => item.id), ...inFlight]) if (gen === generation) await cancelSchedule(current.harness, id);
   };
+  // Awaited by Pi, so the run cannot settle, and send again, before the late prompt is taken.
+  const takeLate = async ({ harness, due }: { harness: Harness; due: Schedule }) => {
+    await restored(harness, due.id);
+    await takeDue(harness, (item) => item.id === due.id);
+  };
   pi.on("message_start", (event) => {
     const { message } = event;
     if (message.role !== "user" && message.role !== "custom") return;
     if (unconfirmed && isDelivery(unconfirmed.due, message)) detach();
+    else if (late && isDelivery(late.due, message)) {
+      const started = late;
+      late = undefined;
+      return takeLate(started).catch(report);
+    }
     else if (message.role === "user" && open && !isScheduledText(messageText(message.content))) cancelOnMessage(generation).catch(report);
   });
   // /tree can bring a waiting prompt's branch back, or leave one behind.
@@ -514,6 +527,7 @@ export default function (pi: ExtensionAPI) {
     openKey = undefined;
     stopWatch = undefined;
     paused = false;
+    late = undefined;
     const lost = detach();
     try {
       if (prevOpen && event.reason === "reload") {
