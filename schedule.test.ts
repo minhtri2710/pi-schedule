@@ -151,13 +151,13 @@ test("a reload that loads index.ts again finds the store and lock the old copy o
 function harnessFor(dir: string, session = crypto.randomUUID()) {
   const handlers = new Map<string, (event: any, ctx: any) => unknown>(), commands = new Map<string, any>(), tools = new Map<string, any>(), sent: string[] = [], statuses: (string | undefined)[] = [], custom: { customType: string; content: string; options: any }[] = [];
   const notes: string[] = [];
-  const env = { idle: true, send: (text: string) => { sent.push(text); }, sendMessage: (message: { customType: string; content: string }, options: any) => { custom.push({ ...message, options }); } };
+  const env = { idle: true, pending: false, send: (text: string) => { sent.push(text); }, sendMessage: (message: { customType: string; content: string }, options: any) => { custom.push({ ...message, options }); } };
   const entries: any[] = [];
   // The session tree: the ids from the root to the current leaf, and every id the session has.
   const tree = { branch: [] as string[], known: new Set<string>() };
   const at = (...ids: string[]) => { tree.branch = ids; for (const id of ids) tree.known.add(id); };
   const treeMethods = { getLeafId: () => tree.branch.at(-1) ?? null, getEntry: (id: string) => tree.known.has(id) ? { id } : undefined, getBranch: () => tree.branch.map((id) => ({ id })) };
-  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session, getEntries: () => entries, ...treeMethods }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle };
+  const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => session, getEntries: () => entries, ...treeMethods }, ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: (text: string) => notes.push(text) }, isIdle: () => env.idle, hasPendingMessages: () => env.pending };
   const contextFor = (other: string) => ({ ...ctx, sessionManager: { getSessionDir: () => dir, getSessionId: () => other, getEntries: () => [], ...treeMethods } });
   return { env, sent, custom, statuses, notes, tools, ctx, entries, contextFor, at, load: async () => {
     const { default: extension } = await import("./index.ts");
@@ -390,6 +390,7 @@ test("switching sessions closes the prior store and lock, clears paused state, a
     sessionManager: { getSessionDir: () => dir, getSessionId: () => id, getEntries: () => [], getLeafId: () => null },
     ui: { setStatus: (_key: string, text?: string) => statuses.push(text), notify: () => {} },
     isIdle: () => idle,
+    hasPendingMessages: () => false,
   });
   const ctxA = ctxFor("session-a"), ctxB = ctxFor("session-b");
   try {
@@ -1489,6 +1490,36 @@ for (const [name, busy] of [["queued behind a long turn", true], ["slow to start
   await ext.emit("agent_start");
   await ext.emit("message_start", { message: { role: "user", content: sent[0] } });
   env.idle = true;
+  await ext.emit("agent_settled");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await left(), []);
+});
+
+// An abort, or a compaction in the middle of a turn, settles the run and leaves a follow-up in Pi's queue.
+test("a prompt an aborted run leaves in Pi's queue is delivered once", async (t) => {
+  const { env, sent, load } = harnessFor("");
+  const ext = await load();
+  t.after(async () => { t.mock.timers.reset(); await ext.emit("session_shutdown", { reason: "quit" }); });
+  env.idle = false;
+  await ext.run("in 30m standup");
+  const open = await shared();
+  const left = async () => (await open.harness.snapshot(Schedules, C))!.schedules.map((item: any) => [item.prompt, item.due, item.fires]);
+  env.idle = true;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await markDue(open.harness);
+  ext.emit("agent_settled");
+  for (let i = 0; i < 200 && !sent.length; i++) await new Promise((resolve) => setImmediate(resolve));
+  env.pending = true;
+  await ext.emit("agent_settled");
+  t.mock.timers.tick(15_000);
+  for (let i = 0; i < 200; i++) await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.reset();
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await left(), []);
+  // The next run takes it off the queue.
+  env.pending = false;
+  await ext.emit("message_start", { message: { role: "user", content: sent[0] } });
   await ext.emit("agent_settled");
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(sent.length, 1);

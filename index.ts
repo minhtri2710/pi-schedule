@@ -318,8 +318,8 @@ export default function (pi: ExtensionAPI) {
           // As a follow-up, so a turn that started meanwhile queues it instead of rejecting it.
           const expire = () => {
             if (unconfirmed !== sent) return;
-            // Pi is working: the prompt may be queued behind a turn or starting.
-            if (!ctxRef?.isIdle()) { sent.timer = setTimeout(expire, CONFIRM_MS); sent.timer.unref?.(); return; }
+            // Pi is working, or holds queued messages: the prompt may be among them or starting.
+            if (!ctxRef?.isIdle() || ctxRef.hasPendingMessages()) { sent.timer = setTimeout(expire, CONFIRM_MS); sent.timer.unref?.(); return; }
             paused = true;
             report(new Error(`pi-schedule: ${due.id} was not seen starting; it is put back until the next run.`));
             putBack().catch(report);
@@ -503,9 +503,10 @@ export default function (pi: ExtensionAPI) {
     kick();
   });
   // A sent prompt starts before the run that takes it settles; one still unseen was rejected.
-  pi.on("agent_settled", async () => {
+  pi.on("agent_settled", async (_event, ctx) => {
     running = false;
-    await putBack().catch(report);
+    // An abort or a compaction in mid-turn settles the run with its follow-ups still queued; Pi starts them with the next run.
+    if (!ctx.hasPendingMessages()) await putBack().catch(report);
     const wasPaused = paused;
     paused = false;
     const gen = generation;
