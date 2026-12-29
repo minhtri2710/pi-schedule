@@ -8,7 +8,7 @@ import { nextCronAt, parseCron } from "./cron.ts";
  * `tz`, which a cron schedule always has. Neither: it fires once. `maxIterations`: a repeating schedule ends after this
  * many deliveries. `cancelOn: "any"`: a one-shot that a message from the user, other than a scheduled prompt, cancels.
  */
-export type Timing = { every?: number; cron?: string; tz?: string; maxIterations?: number; cancelOn?: "any" };
+type Timing = { every?: number; cron?: string; tz?: string; maxIterations?: number; cancelOn?: "any" };
 /**
  * `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's.
  * `anchor`: the session's leaf when the schedule was created; its prompt is sent only on a branch that still has it.
@@ -18,13 +18,13 @@ export type Schedule = Timing & { id: string; taskId: number; prompt: string; ne
  * `sent`: the delivery taken last, with when it was taken. It stays after its prompt started, since the session file gets
  * the message only later; the next take replaces it, and the next open of the store settles it (`settleSent`).
  */
-export type ScheduleState = { schedules: Schedule[]; sent?: Schedule & { takenAt: number } } & Record<string, JsonValue>;
+type ScheduleState = { schedules: Schedule[]; sent?: Schedule & { takenAt: number } } & Record<string, JsonValue>;
 export const Schedules = defineDoc<ScheduleState>({ kind: "schedule.state", version: 1, scope: "session", initial: () => ({ schedules: [] }), checkpointWhen: (_value, _ops, info) => info.deltasSinceBase > 32 });
 
 export const MIN_INTERVAL_MS = 60_000;
 /** A model that is prompt-injected could otherwise register timers without end, each repeat costing a turn. */
 export const MAX_SCHEDULES = 20;
-export const MAX_DELAY_MS = 366 * 24 * 60 * 60 * 1000;
+const MAX_DELAY_MS = 366 * 24 * 60 * 60 * 1000;
 export const MAX_PROMPT_CHARS = 8000;
 /** The range a duration may have, as the tool and the command name it: derived from the limits, so the text cannot drift from them. */
 export const DURATION_RANGE = `${MIN_INTERVAL_MS / 60_000}m to ${MAX_DELAY_MS / 86_400_000}d`;

@@ -27,7 +27,7 @@ test("a repeating schedule rejects an imprecise delivery cap", () => {
   assert.throws(() => planSchedule({ every: "1m", maxIterations: 2 ** 53 }, 1_000_000), /safe integer/);
 });
 
-test("timers survive a restart, a missed slot fires once, and a cancelled timer never fires", async () => {
+test("timers survive a restart, a missed slot fires once, and a cancelled timer never fires", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "schedule-"));
   let now = 1_000_000;
   const open = async () => {
@@ -227,7 +227,6 @@ test("the schedule tool creates, lists and cancels schedules, refuses bad input,
   } finally {
     await ext.emit("session_shutdown", { reason: "quit" });
   }
-  void env;
 });
 
 test("at most MAX_SCHEDULES schedules exist at once, from the tool or the command", async () => {
@@ -1083,14 +1082,11 @@ test("a stale openFor racing reload shutdown leaves retained() intact and does n
     return { emit: (name: string, event: any = {}) => handlers.get(name)!(event, ctx), run: (args: string) => commands.get("schedule").handler(args, ctx) };
   };
   const first = makeInstance(staleStatuses);
-  const second = makeInstance(nextStatuses);
   const opening = first.run("list");
   await until(() => openEntered);
   // Reload shutdown runs while first's openStore is still pending.
   const reloading = first.emit("session_shutdown", { reason: "reload" }) as Promise<void>;
-  await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(retainedMap().has(key), true);
-  // Second instance takes over? First verify stale openFor doesn't clear retained() or clobber reportTo.
   t.mock.timers.enable({ apis: ["setTimeout"] });
   release();
   await Promise.all([opening, reloading]);

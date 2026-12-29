@@ -47,7 +47,7 @@ const closing = () => processState("pi-schedule.closing", () => new Map<string, 
 
 const CONFIRM_MS = 15_000;
 const when = (at: number) => new Date(at).toLocaleString();
-const stringEnum = <T extends readonly string[]>(values: T, options?: { description?: string }) => Type.Unsafe<T[number]>(StringEnum(values, options));
+const stringEnum = <T extends readonly string[]>(values: T) => Type.Unsafe<T[number]>(StringEnum(values));
 const ScheduleSchema = Type.Object({
   action: stringEnum(["create", "list", "cancel"] as const),
   in: Type.Optional(Type.String({ description: "create: send the prompt once after this long, e.g. 30m, 2h, 1d (" + DURATION_RANGE + ")" })),
