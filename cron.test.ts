@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nextCronAt, parseCron, timeZone } from "./cron.ts";
+import { nextCronAt, parseCron } from "./cron.ts";
 
 const next = (expression: string, tz: string | undefined, after: string) => {
   const at = nextCronAt(parseCron(expression, tz), Date.parse(after));
@@ -32,10 +32,14 @@ test("the zone comes from CRON_TZ or tz, is checked by Intl, and both must agree
   assert.equal(parseCron("CRON_TZ=Asia/Tokyo 0 9 * * *").tz, "Asia/Tokyo");
   assert.equal(parseCron("0 9 * * *", "Asia/Tokyo").tz, "Asia/Tokyo");
   assert.equal(parseCron("CRON_TZ=Asia/Tokyo 0 9 * * *", "Asia/Tokyo").fields, "0 9 * * *");
-  assert.equal(parseCron("0 9 * * *").tz, timeZone(Intl.DateTimeFormat().resolvedOptions().timeZone), "the host's zone by default");
+  assert.equal(parseCron("0 9 * * *").tz, parseCron("0 9 * * *", Intl.DateTimeFormat().resolvedOptions().timeZone).tz, "the host's zone by default");
   assert.throws(() => parseCron("0 9 * * *", "Mars/Olympus"), /Mars\/Olympus is not an IANA time zone/);
   assert.throws(() => parseCron("CRON_TZ=Nowhere 0 9 * * *"), /Nowhere is not an IANA time zone/);
   assert.throws(() => parseCron("CRON_TZ=Asia/Tokyo 0 9 * * *", "Europe/Berlin"), /disagree/);
+});
+
+test("cron refuses a numeric offset in place of an IANA time zone", () => {
+  assert.throws(() => parseCron("0 9 * * *", "+01:00"), /not an IANA time zone/);
 });
 
 test("the next fire is the first matching wall-clock minute strictly after the given instant", () => {
@@ -47,6 +51,10 @@ test("the next fire is the first matching wall-clock minute strictly after the g
   assert.equal(next("CRON_TZ=Europe/Berlin 0 0 * * 0", undefined, "2026-12-11T00:00:00Z"), "2026-12-12T23:00:00.000Z");
   assert.equal(next("0 0 29 2 *", "UTC", "2026-01-01T00:00:00Z"), "2028-02-29T00:00:00.000Z");
   assert.equal(next("0 0 31 2 *", "UTC", "2026-01-01T00:00:00Z"), undefined, "a date that never exists");
+});
+
+test("cron crosses from year 99 to 100 without skipping wall-clock minutes", () => {
+  assert.equal(next("* * * * *", "UTC", "0099-12-31T23:59:59Z"), "0100-01-01T00:00:00.000Z");
 });
 
 test("restricted day of month and day of week match either, as in Vixie cron; a * in one leaves only the other", () => {

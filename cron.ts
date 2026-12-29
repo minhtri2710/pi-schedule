@@ -17,22 +17,30 @@ const MAX_OFFSET = 14 * HOUR;
  * single-spaced, without a CRON_TZ prefix. `anyDay`: day of month and day of week both restricted, so a date matching
  * either matches, as in Vixie cron; otherwise a date must match both. `clock`: reads wall-clock time in `tz`.
  */
-export type Cron = { fields: string; tz: string; minutes: number[]; hours: number[]; days: Set<number>; months: Set<number>; weekdays: Set<number>; anyDay: boolean; clock: Intl.DateTimeFormat };
+type Cron = { fields: string; tz: string; minutes: number[]; hours: number[]; days: Set<number>; months: Set<number>; weekdays: Set<number>; anyDay: boolean; clock: Intl.DateTimeFormat };
 
 /** The IANA zone `tz` names, in its canonical spelling; throws for a name Intl does not know. */
-export function timeZone(tz: string): string {
+function timeZone(tz: string): string {
   try {
-    return new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone;
-  } catch {
-    throw new Error(`${tz} is not an IANA time zone, such as Europe/Berlin`);
-  }
+    const zone = new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone;
+    if (!/^[+-]/.test(zone)) return zone;
+  } catch {}
+  throw new Error(`${tz} is not an IANA time zone, such as Europe/Berlin`);
 }
 
 /** The wall-clock time `clock` reads at `instant`, to the second, as milliseconds of the same reading in UTC. */
 function wall(instant: number, clock: Intl.DateTimeFormat) {
   const parts: Record<string, number> = {};
-  for (const part of clock.formatToParts(instant)) if (part.type !== "literal") parts[part.type] = Number(part.value);
-  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  let bc = false;
+  for (const part of clock.formatToParts(instant)) {
+    if (part.type === "era") bc = part.value === "BC";
+    else if (part.type !== "literal") parts[part.type] = Number(part.value);
+  }
+  const year = bc ? 1 - parts.year : parts.year;
+  if (year < 0 || year >= 100) return Date.UTC(year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  const date = new Date(0);
+  date.setUTCFullYear(year, parts.month - 1, parts.day);
+  return date.setUTCHours(parts.hour, parts.minute, parts.second);
 }
 const offsetAt = (instant: number, clock: Intl.DateTimeFormat) => wall(instant, clock) - Math.floor(instant / 1000) * 1000;
 
@@ -70,7 +78,7 @@ export function parseCron(text: string, tz?: string): Cron {
   return {
     fields: parts.join(" "),
     tz: zone,
-    clock: new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }),
+    clock: new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", era: "short", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }),
     minutes,
     hours,
     days: new Set(days),
