@@ -1130,6 +1130,20 @@ test("describe strips Cf bidi chars and report flattens control and Cf chars bef
   }
 });
 
+test("malformed terminal sequences in a delivery error do not consume its diagnostic", async (t) => {
+  const { env, statuses, load } = harnessFor("");
+  const ext = await load();
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.idle = false;
+  env.send = () => { throw new Error("\x1b[".repeat(4096) + "\nmissing"); };
+  await ext.run("in 30m trigger");
+  await markDue((await shared()).harness);
+  env.idle = true;
+  await ext.emit("agent_settled");
+  await until(() => statuses.some((text) => text?.endsWith("missing")));
+  assert.ok(statuses.some((text) => text?.endsWith("missing") && !text.includes("\x1b")));
+});
+
 test("in-flight cancel in one session does not collide with or suppress restore of the same 8-char id in another session", async (t) => {
   const dirA = await mkdtemp(join(tmpdir(), "schedule-collide-a-"));
   const dirB = await mkdtemp(join(tmpdir(), "schedule-collide-b-"));
@@ -1288,6 +1302,24 @@ test("crash recovery retries missing prompts but not deliveries already in the s
   // A repeating prompt has the same text each time: an earlier delivery does not stand for this one.
   session.entries.push({ type: "message", timestamp: new Date(Date.now() - 60_000).toISOString(), message: { role: "user", content: await crash(undefined, 60_000) } });
   assert.deepEqual((await reopen()).map((item: Schedule) => [item.prompt, item.fires, item.due]), [["reminder", 0, true]]);
+});
+
+test("malformed content blocks in session history do not confirm a pending delivery", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-crash-content-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const session = harnessFor(dir);
+  session.env.idle = false;
+  const first = await session.load();
+  await first.run("in 30m reminder");
+  const { harness } = await shared();
+  await markDue(harness);
+  const due = (await takeDue(harness))!;
+  await first.emit("session_shutdown", { reason: "quit" });
+  session.entries.push({ type: "message", timestamp: new Date().toISOString(), message: { role: "user", content: [null, { type: "text", text: scheduledPrefix(due) + due.prompt }] } });
+  const reopened = await session.load();
+  t.after(() => reopened.emit("session_shutdown", { reason: "quit" }));
+  const { schedules } = (await reopened.tool({ action: "list" })).structuredContent;
+  assert.deepEqual(schedules.map((item: Schedule) => [item.id, item.due, item.fires]), [[due.id, true, 0]]);
 });
 
 test("takeDue passes over a schedule that is not ready, without holding back a later one", async () => {

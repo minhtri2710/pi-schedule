@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { formatSize, truncateHead, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { BACKGROUND_CONTEXT as C } from "@earendil-works/chord/context";
 import { createModels, StringEnum, type JsonValue } from "@earendil-works/pi-ai";
-import { replaceControlCharacters, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type Static, Type } from "typebox";
 import { createRegistry, defineExtension, Harness, type Report } from "@earendil-works/pi-durable";
 import {
@@ -90,12 +89,24 @@ const scheduleItem = ({ taskId: _taskId, dueAt: _dueAt, anchor: _anchor, ...item
 /** Whether the session is on the branch `item` was set on: only there is its prompt sent. */
 const isHere = (sessionManager: ExtensionContext["sessionManager"], item: Schedule) => onBranch(sessionManager, item.anchor ?? null);
 const isWaiting = (sessionManager: ExtensionContext["sessionManager"], item: Schedule) => item.due && !isHere(sessionManager, item);
-const messageText = (content: unknown) => typeof content === "string" ? content : Array.isArray(content) ? content.map((part: { type: string; text?: string }) => part.type === "text" ? part.text ?? "" : "").join("") : "";
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const text: string[] = [];
+  for (const part of content) {
+    if (typeof part?.type !== "string") return "";
+    if (part.type === "text") {
+      if (typeof part.text !== "string") return "";
+      text.push(part.text);
+    }
+  }
+  return text.join("");
+}
 /** Whether `message` is the prompt of this delivery. A model-created one goes out as pi-schedule's custom message, a user's as a user message: only that message counts. */
 const isDelivery = (due: Schedule, message: { role: string; customType?: string; content?: unknown } | undefined) =>
   message !== undefined && (due.by === "model" ? message.role === "custom" && message.customType === "pi-schedule" : message.role === "user") && messageText(message.content).startsWith(scheduledPrefix(due));
 const flattenStatus = (text: string) =>
-  replaceControlCharacters(stripTerminalSequences(text).replace(/\p{Cf}/gu, "\u0000")).trim();
+  text.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]_][^\x07\x1b]*(?:\x07|\x1b\\))/g, "").replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, " ").trim();
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
 const printable = (text: string) => text.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "");
 const describe = (item: Schedule, waiting: boolean) =>
