@@ -49,4 +49,4 @@ Schedules are kept in `pi-schedule-<hash>.sqlite` in the session directory. Sess
 
 ## Working on pi-schedule
 
-Run `npm install --legacy-peer-deps --no-package-lock`, then `npm run typecheck` and `npm test`. To try a local copy of the shared package, run `npm install --no-save --install-links ../pi-durable-shared` afterwards (not `npm link`).
+Run `npm install --legacy-peer-deps`, then `npm run typecheck` and `npm test`. To try a local copy of the shared package, run `npm install --no-save --install-links ../pi-durable-shared` afterwards (not `npm link`).
