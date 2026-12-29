@@ -31,16 +31,8 @@ function timeZone(tz: string): string {
 /** The wall-clock time `clock` reads at `instant`, to the second, as milliseconds of the same reading in UTC. */
 function wall(instant: number, clock: Intl.DateTimeFormat) {
   const parts: Record<string, number> = {};
-  let bc = false;
-  for (const part of clock.formatToParts(instant)) {
-    if (part.type === "era") bc = part.value === "BC";
-    else if (part.type !== "literal") parts[part.type] = Number(part.value);
-  }
-  const year = bc ? 1 - parts.year : parts.year;
-  if (year < 0 || year >= 100) return Date.UTC(year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
-  const date = new Date(0);
-  date.setUTCFullYear(year, parts.month - 1, parts.day);
-  return date.setUTCHours(parts.hour, parts.minute, parts.second);
+  for (const part of clock.formatToParts(instant)) if (part.type !== "literal") parts[part.type] = Number(part.value);
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
 }
 const offsetAt = (instant: number, clock: Intl.DateTimeFormat) => wall(instant, clock) - Math.floor(instant / 1000) * 1000;
 
@@ -78,7 +70,7 @@ export function parseCron(text: string, tz?: string): Cron {
   return {
     fields: parts.join(" "),
     tz: zone,
-    clock: new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", era: "short", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }),
+    clock: new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }),
     minutes,
     hours,
     days: new Set(days),

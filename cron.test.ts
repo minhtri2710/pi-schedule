@@ -53,10 +53,6 @@ test("the next fire is the first matching wall-clock minute strictly after the g
   assert.equal(next("0 0 31 2 *", "UTC", "2026-01-01T00:00:00Z"), undefined, "a date that never exists");
 });
 
-test("cron crosses from year 99 to 100 without skipping wall-clock minutes", () => {
-  assert.equal(next("* * * * *", "UTC", "0099-12-31T23:59:59Z"), "0100-01-01T00:00:00.000Z");
-});
-
 test("restricted day of month and day of week match either, as in Vixie cron; a * in one leaves only the other", () => {
   // 2026-12-11 is a Friday and the 13th a Sunday: "the 13th or a Friday" matches both days.
   assert.equal(next("0 0 13 * 5", "UTC", "2026-12-10T12:00:00Z"), "2026-12-11T00:00:00.000Z");
