@@ -37,20 +37,20 @@ test("timers survive a restart, a missed slot fires once, and a cancelled timer 
     harness.resume();
     return harness;
   };
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
   try {
     let harness = await open();
+    t.after(() => harness.close(C));
     const once = await addSchedule(harness, "standup", now + 60_000);
     const hourly = await addSchedule(harness, "check CI", now + 3_600_000, { every: 3_600_000 });
     const cancelled = await addSchedule(harness, "never", now + 60_000);
-    await removeSchedule(harness, cancelled);
-    await settle();
+    const removed = (await removeSchedule(harness, cancelled))!;
+    await harness.waitForTask(removed.taskId as TaskId, C);
     assert.equal(await takeDue(harness), undefined);
     await harness.close(C);
 
     now += 3 * 3_600_000 + 5;
     harness = await open();
-    await settle();
+    await waitForSchedules(harness, (items) => items.some((item) => item.id === hourly && item.due) && items.some((item) => item.id === once && item.due));
     const first = await takeDue(harness);
     const second = await takeDue(harness);
     assert.deepEqual([first?.id, second?.id], [once, hourly]);
@@ -178,8 +178,24 @@ const shared = async () => { const all = (globalThis as any)[Symbol.for("pi-sche
 const markDue = (harness: Harness) => harness.commit(async (tx) => { for (const item of (await tx.doc(Schedules)).schedules) item.due = true; }, C);
 const until = async (check: () => boolean) => { for (let i = 0; i < 100 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10)); };
 
+async function waitForSchedules(harness: Harness, check: (items: Schedule[]) => boolean) {
+  const watch = (await harness.watchDoc(Schedules, C))!;
+  try {
+    if (check(watch.value.schedules)) return;
+    await new Promise<void>((resolve, reject) => {
+      watch.start(async (call) => {
+        if (call.kind === "failed") reject(call.error);
+        else if (check(call.value.schedules)) resolve();
+      });
+      void watch.closed.then(() => reject(new Error("Schedule watch closed before the expected state")));
+    });
+  } finally {
+    await watch.stop();
+  }
+}
+
 test("the schedule tool creates, lists and cancels schedules, refuses bad input, and a created one is delivered as the model's own message", async () => {
-  const { env, sent, custom, load } = harnessFor("");
+  const { sent, custom, load } = harnessFor("");
   const ext = await load();
   try {
     const created = await ext.tool({ action: "create", in: "30m", prompt: "check CI" });
@@ -572,7 +588,8 @@ test("the order of delivery is the order in which schedules fell due, not their 
     const daily = await addSchedule(harness, "daily", now + 60_000, { every: 86_400_000 });
     const minutely = await addSchedule(harness, "minutely", now + 120_000, { every: 60_000 });
     now += 3 * 60_000;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    harness.resume();
+    await waitForSchedules(harness, (items) => items.length === 2 && items.every((item) => item.due));
     assert.deepEqual([(await takeDue(harness))?.id, (await takeDue(harness))?.id], [daily, minutely]);
   } finally {
     await harness.close(C);
@@ -858,7 +875,6 @@ async function clocked(dir: string, start: number) {
     await store.harness.close(C);
     clock.now += ms;
     store.harness = await open();
-    await new Promise((resolve) => setTimeout(resolve, 100));
   } };
   return store;
 }
@@ -873,6 +889,7 @@ test("a cron schedule fires at its next matching time and skips the slots missed
   const id = await addSchedule(store.harness, "evening", firstAt, timing);
   // Three days of slots pass while closed: one delivery, and the next slot is the one after now.
   await store.later(Date.parse("2026-12-14T09:30:00Z") - store.clock.now);
+  await waitForSchedules(store.harness, (items) => items.some((item) => item.id === id && item.due));
   const harness = store.harness;
   const taken = await takeDue(harness);
   assert.deepEqual([taken?.id, taken?.fires, taken?.cron, taken?.tz], [id, 1, "0 18 * * *", "Asia/Tokyo"]);
@@ -892,6 +909,7 @@ test("a capped schedule delivers maxIterations times, numbered N/M, and then end
   for (let i = 0; i < 4; i++) {
     await store.later(60_000);
     const harness = store.harness;
+    if (i < 2) await waitForSchedules(harness, (items) => items.some((item) => item.id === id && item.due));
     const taken = await takeDue(harness);
     if (!taken) continue;
     prefixes.push(scheduledPrefix(taken));
@@ -1244,13 +1262,17 @@ test("a put-back across the final slot leaves the remaining capped delivery arme
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = await clocked(dir, 1_000_000);
   t.after(() => store.harness.close(C));
-  await addSchedule(store.harness, "twice", store.clock.now + 60_000, { every: 60_000, maxIterations: 2 });
+  const id = await addSchedule(store.harness, "twice", store.clock.now + 60_000, { every: 60_000, maxIterations: 2 });
+  const waitDue = () => waitForSchedules(store.harness, (items) => items.some((item) => item.id === id && item.due));
   await store.later(110_000);
+  await waitDue();
   const first = (await takeDue(store.harness))!;
   await store.later(10_000);
+  await waitDue();
   await restoreDue(store.harness, first);
   assert.equal((await takeDue(store.harness))?.fires, 1);
   await store.later(60_000);
+  await waitDue();
   assert.equal((await takeDue(store.harness))?.fires, 2);
   assert.deepEqual((await store.harness.snapshot(Schedules, C))!.schedules, []);
 });
