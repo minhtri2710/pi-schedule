@@ -10,6 +10,12 @@
   "engines": {
     "node": ">=22.18.0"
   },
+  "files": [
+    "index.ts",
+    "schedule.ts",
+    "cron.ts",
+    "docs/reference.md"
+  ],
   "dependencies": {
     "@earendil-works/chord": "1.11.0",
     "@earendil-works/pi-durable": "1.11.0",
@@ -18,7 +24,6 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": ">=1.11.0",
     "@earendil-works/pi-coding-agent": ">=1.11.0",
-    "@earendil-works/pi-tui": "*",
     "typebox": ">=1.4.7"
   },
   "scripts": {
@@ -34,7 +39,6 @@
   "devDependencies": {
     "@earendil-works/pi-ai": "1.11.0",
     "@earendil-works/pi-coding-agent": "1.11.0",
-    "@earendil-works/pi-tui": "1.11.0",
     "@types/node": "^22.20.7",
     "typebox": "1.4.7",
     "typescript": "^7.0.2"

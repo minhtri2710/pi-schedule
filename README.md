@@ -2,7 +2,7 @@
 
 pi-schedule makes Pi remind itself. Set a prompt for later, or repeat it, and Pi receives it when the time comes, once it is free.
 
-![Two schedules listed: one every two hours, one on weekday mornings, each with its next time](docs/images/list.png)
+![Two schedules listed: one every two hours, one on weekday mornings, each with its next time](https://raw.githubusercontent.com/minhtri2710/pi-schedule/main/docs/images/list.png)
 
 ## What you can do with it
 
