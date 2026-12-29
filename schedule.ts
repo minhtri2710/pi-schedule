@@ -53,7 +53,7 @@ export function planSchedule(request: ScheduleRequest, now: number): Timing & { 
   if (request.cancelOn !== undefined && request.in === undefined) throw new Error("cancelOn applies only to in");
   if (request.maxIterations !== undefined) {
     if (request.in !== undefined) throw new Error("maxIterations applies only to every or cron");
-    if (!Number.isInteger(request.maxIterations) || request.maxIterations < 1) throw new Error("maxIterations must be a whole number of at least 1");
+    if (!Number.isSafeInteger(request.maxIterations) || request.maxIterations < 1) throw new Error("maxIterations must be a safe integer of at least 1");
   }
   const ends = { ...(request.maxIterations !== undefined ? { maxIterations: request.maxIterations } : {}), ...(request.cancelOn ? { cancelOn: request.cancelOn } : {}) };
   if (request.cron !== undefined) {

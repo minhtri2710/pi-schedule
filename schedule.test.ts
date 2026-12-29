@@ -23,6 +23,10 @@ test("durations accept one minute to a year and reject the rest", () => {
   for (const bad of ["59s", "367d", "30s", "400d", "5", "m", "-1h"]) assert.equal(parseDuration(bad), undefined, bad);
 });
 
+test("a repeating schedule rejects an imprecise delivery cap", () => {
+  assert.throws(() => planSchedule({ every: "1m", maxIterations: 2 ** 53 }, 1_000_000), /safe integer/);
+});
+
 test("timers survive a restart, a missed slot fires once, and a cancelled timer never fires", async () => {
   const dir = await mkdtemp(join(tmpdir(), "schedule-"));
   let now = 1_000_000;

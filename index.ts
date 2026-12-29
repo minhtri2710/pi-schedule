@@ -58,7 +58,7 @@ const ScheduleSchema = Type.Object({
         "create: send the prompt repeatedly at the times of a five-field cron expression (minute hour day-of-month month day-of-week; *, */n, a-b, lists), e.g. 0 9 * * 1-5; may start with CRON_TZ=<IANA zone>"
     })),
   tz: Type.Optional(Type.String({ description: "create with cron: the IANA time zone its fields are read in, e.g. Europe/Berlin; the host's zone when omitted" })),
-  maxIterations: Type.Optional(Type.Integer({ minimum: 1, description: "create with every or cron: stop after this many deliveries" })),
+  maxIterations: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "create with every or cron: stop after this many deliveries" })),
   cancelOn: Type.Optional(Type.Literal("any", { description: "create with in: cancel the reminder when any message from the user arrives before it is due" })),
   prompt: Type.Optional(Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, description: "create: the message that is sent to you when it is due" })),
   id: Type.Optional(Type.String({ description: "cancel: the schedule id from create or list" })),
