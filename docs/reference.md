@@ -7,11 +7,11 @@ For people who already use pi-schedule and want the details. New here? Start wit
 - `/schedule in 30m [--cancel-on any] <prompt>`: send `<prompt>` once, in 30 minutes. With `--cancel-on any`, a message the user writes before then cancels it; a prompt a schedule delivered does not count.
 - `/schedule every 2h [--max <n>] <prompt>`: send it every two hours; `--max <n>` ends it after `n` deliveries.
 - `/schedule cron [CRON_TZ=<zone>] <min> <hour> <dom> <month> <dow> [--tz <zone>] [--max <n>] <prompt>`: send it at the times of a five-field cron expression, such as `/schedule cron 0 9 * * 1-5 standup notes`.
-- `/schedule list`, `/schedule cancel <id>`.
+- `/schedule` or `/schedule list` to list schedules; `/schedule cancel <id>` to cancel one.
 
 ## The schedule tool
 
-The `schedule` tool gives the model the same three actions: `create` with exactly one of `in`, `every` or `cron` and a `prompt` (plus `tz` with `cron`, `maxIterations` with `every` or `cron`, `cancelOn: "any"` with `in`), `list`, and `cancel` with an `id`. It has the same limits as the command.
+The `schedule` tool gives the model the same three actions: `create` with exactly one of `in`, `every` or `cron` and a `prompt` (plus `tz` with `cron`, `maxIterations` with `every` or `cron`, `cancelOn: "any"` with `in`), `list`, and `cancel` with an `id`. It has the same limits as the command. The model can cancel only schedules it created; the user can cancel any schedule.
 
 A repeating schedule costs the model a turn each time it fires, so the tool's description asks it to use `every` and `cron` sparingly and to give them `maxIterations` when the work has an end; schedules show in the status bar and `/schedule cancel` stops any of them.
 
@@ -25,7 +25,7 @@ An expression that matches no date within eight years (`0 0 31 2 *`) is refused.
 
 ## Counting and cancelling
 
-`maxIterations` (`--max`) counts deliveries, so `[scheduled <id> 2/5]` starts the second of five; the schedule leaves the list after its last one. A send that Pi refuses does not count, even if the next slot passes before Pi retries. `cancelOn: "any"` (`--cancel-on any`) is for a one-shot reminder that is moot once the user writes: any user message other than a delivered schedule prompt cancels every such reminder of the session, except one already due and waiting for its branch.
+`maxIterations` (`--max`) must be a positive safe integer (up to 9,007,199,254,740,991) and counts deliveries, so `[scheduled <id> 2/5]` starts the second of five; the schedule leaves the list after its last one. A send that Pi refuses does not count, even if the next slot passes before Pi retries. `cancelOn: "any"` (`--cancel-on any`) is for a one-shot reminder that is moot once the user writes: any user message other than a delivered schedule prompt cancels every such reminder of the session, except one already due and waiting for its branch.
 
 ## Branches
 
@@ -45,8 +45,8 @@ Schedules belong to the session: resume the session (`pi -c`, `/resume`) to keep
 
 A `/reload` keeps the store and its lock open for the reloaded instance; when no instance takes them over within a minute (the reload disabled pi-schedule), they are closed.
 
-Schedules are kept in a SQLite file next to the session.
+Schedules are kept in `pi-schedule-<hash>.sqlite` in the session directory. Sessions without a directory keep schedules in memory only.
 
 ## Working on pi-schedule
 
-Run `npm install --legacy-peer-deps`, then `npm run typecheck` and `npm test`. To try a local copy of the shared package, run `npm install --no-save --install-links ../pi-durable-shared` afterwards (not `npm link`).
+Run `npm install --legacy-peer-deps --no-package-lock`, then `npm run typecheck` and `npm test`. To try a local copy of the shared package, run `npm install --no-save --install-links ../pi-durable-shared` afterwards (not `npm link`).

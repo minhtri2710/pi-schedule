@@ -20,7 +20,7 @@ You need Pi 1.11 or newer, Node 22.18 or newer, and a model you are signed in to
 pi install https://github.com/minhtri2710/pi-schedule
 ```
 
-Then turn on Pi's code mode, which the model uses to reach the schedule tool (the `/schedule` command works without it). Code mode lets the model call tools from short scripts, and it is off by default. Add this to `~/.pi/agent/settings.json`, or add `"+codemode"` to the list if you already have one:
+To let the model reach the deferred `schedule` tool, turn on Pi's code mode (the `/schedule` command works without it, and Pi's `tool_search` can also find and activate the tool). Code mode lets the model call tools from short scripts, and it is off by default. Add this to `~/.pi/agent/settings.json`, or add `"+codemode"` to the list if you already have one:
 
 ```json
 { "defaultTools": ["+codemode"] }
@@ -34,7 +34,7 @@ Restart Pi.
 /schedule in 30m Check whether the tests still pass
 ```
 
-The status bar shows how many schedules are waiting and when the next one is due.
+The status bar shows how many schedules exist, when the next one is due, and how many are waiting on another branch.
 
 ## Commands
 
@@ -51,7 +51,7 @@ Add these before the prompt:
 - `--max 5`: stop a repeating schedule after five times.
 - `--cancel-on any`: with `in`, cancel it if you write anything first.
 
-The five `cron` fields are minute, hour, day of month, month and day of week. They use your computer's time zone unless you add `--tz Europe/Berlin`.
+The five `cron` fields are minute, hour, day of month, month and day of week. They use your computer's time zone unless you add `--tz Europe/Berlin` or prefix the fields with `CRON_TZ=Europe/Berlin`.
 
 ## Good to know
 
