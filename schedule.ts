@@ -12,8 +12,9 @@ type Timing = { every?: number; cron?: string; tz?: string; maxIterations?: numb
 /**
  * `by: "model"`: created through the schedule tool, so its prompt is the model's own text, never the user's.
  * `anchor`: the session's leaf when the schedule was created; its prompt is sent only on a branch that still has it.
+ * `error`: why its next time could not be told; it has no timer any more, and stays listed until it is cancelled.
  */
-export type Schedule = Timing & { id: string; taskId: number; prompt: string; nextAt: number; fires: number; due: boolean; dueAt?: number; by?: "model"; anchor?: string };
+export type Schedule = Timing & { id: string; taskId: number; prompt: string; nextAt: number; fires: number; due: boolean; dueAt?: number; by?: "model"; anchor?: string; error?: string };
 /**
  * `sent`: the delivery taken last, with when it was taken. It stays after its prompt started, since the session file gets
  * the message only later; the next take replaces it, and the next open of the store settles it (`settleSent`).
@@ -102,7 +103,9 @@ export const Timer = defineTask<{ id: string }, { phase: "sleep" } | { phase: "f
         // nextAt moves on at once, so the first time it was due is kept for the order of delivery.
         if (!schedule.due) schedule.dueAt = schedule.nextAt;
         schedule.due = true;
-        const next = followingAt(schedule, runtime.now());
+        let next: number | undefined;
+        // A throw would fault the timer with the due unmarked: the prompt would never come, and the list would still promise it.
+        try { next = followingAt(schedule, runtime.now()); } catch (error) { schedule.error = error instanceof Error ? error.message : String(error); }
         if (next === undefined) return { status: "terminal", outcome: { status: "completed", result: null } };
         schedule.nextAt = next;
         return { status: "sleeping", until: schedule.nextAt, checkpoint: { phase: "fire" } };
@@ -196,7 +199,7 @@ export async function restoreDue(harness: Harness, taken: Schedule) {
       else delete schedule.dueAt;
       schedule.fires = Math.max(0, schedule.fires - 1);
       // The next slot may have ended the timer while this take still counted towards the cap.
-      if (schedule.maxIterations === schedule.fires + 2) {
+      if (!schedule.error && schedule.maxIterations === schedule.fires + 2) {
         const timer = await tx.task(schedule.taskId as TaskId);
         if (timer?.state.status === "terminal") {
           schedule.nextAt = followingAt(schedule, timer.endedAt ?? schedule.nextAt)!;

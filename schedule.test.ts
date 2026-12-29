@@ -896,6 +896,27 @@ test("a cron schedule fires at its next matching time and skips the slots missed
   assert.equal(new Date((await harness.snapshot(Schedules, C))!.schedules[0].nextAt).toISOString(), "2026-12-15T09:00:00.000Z");
 });
 
+test("a schedule whose zone Intl refuses delivers what fell due, then stops with the reason and leaves the others running", { timeout: 15_000 }, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "schedule-zone-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await clocked(dir, Date.parse("2026-12-11T08:30:00Z"));
+  t.after(() => store.harness.close(C));
+  const firstAt = store.clock.now + 60_000;
+  const bad = await addSchedule(store.harness, "bad", firstAt, { cron: "* * * * *", tz: "+01:00", maxIterations: 2 });
+  const good = await addSchedule(store.harness, "good", firstAt + 1, { cron: "* * * * *", tz: "UTC" });
+  await store.later(120_000);
+  await waitForSchedules(store.harness, (items) => items.filter((item) => item.due).length === 2);
+  const taken = (await takeDue(store.harness))!;
+  assert.equal(taken.id, bad);
+  await restoreDue(store.harness, taken);
+  assert.equal((await takeDue(store.harness))?.id, bad, "a put-back does not start it again");
+  const items = (await store.harness.snapshot(Schedules, C))!.schedules, item = (id: string) => items.find((each) => each.id === id)!;
+  assert.match(item(bad).error ?? "", /\+01:00 is not an IANA time zone/);
+  assert.equal(item(bad).due, false);
+  assert.equal(item(good).error, undefined);
+  assert.equal(new Date(item(good).nextAt).toISOString(), "2026-12-11T08:33:00.000Z");
+});
+
 test("a capped schedule delivers maxIterations times, numbered N/M, and then ends with its timer", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "schedule-cap-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -1360,6 +1381,23 @@ test("takeDue passes over a schedule that is not ready, without holding back a l
   } finally {
     await harness.close(C);
   }
+});
+
+test("a schedule that stopped is announced once, listed with its reason, and is no next time in the status bar", async (t) => {
+  const { env, notes, statuses, at, load } = harnessFor("");
+  const ext = await load();
+  t.after(() => ext.emit("session_shutdown", { reason: "quit" }));
+  env.idle = false;
+  at("root", "launch");
+  await ext.run("every 1h poll the build");
+  const { harness } = await shared();
+  for (const fires of [1, 2]) await (harness as Harness).commit(async (tx) => { Object.assign((await tx.doc(Schedules)).schedules[0], { error: "+01:00 is not a zone", fires }); }, C);
+  await until(() => statuses.at(-1) === "schedule 1 · next -");
+  await ext.run("list");
+  assert.match(notes.at(-1)!, /stopped: \+01:00 is not a zone · fired 2/);
+  const announced = notes.filter((text) => /fires no more/.test(text));
+  assert.equal(announced.length, 1);
+  assert.match(announced[0], /poll the build.*\+01:00 is not a zone.*\/schedule cancel/);
 });
 
 test("a prompt due on another branch waits, is announced once, and goes out once when its branch is back", async (t) => {

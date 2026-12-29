@@ -23,6 +23,8 @@ The fields are read in an IANA time zone: a `CRON_TZ=<zone>` prefix or `tz` (bot
 
 An expression that matches no date within eight years (`0 0 31 2 *`) is refused.
 
+If the next time of a stored schedule cannot be told, for example because the system no longer knows its zone, what is due is still sent, then the schedule stops. You are told once, and `/schedule list` shows the reason until you cancel it.
+
 ## Counting and cancelling
 
 `maxIterations` (`--max`) must be a positive safe integer (up to 9,007,199,254,740,991) and counts deliveries, so `[scheduled <id> 2/5]` starts the second of five; the schedule leaves the list after its last one. A send that Pi refuses does not count, even if the next slot passes before Pi retries. `cancelOn: "any"` (`--cancel-on any`) is for a one-shot reminder that is moot once the user writes: any user message other than a delivered schedule prompt cancels every such reminder of the session, except one already due and waiting for its branch.

@@ -75,6 +75,7 @@ const ScheduleItemSchema = Type.Object({
   maxIterations: Type.Optional(Type.Integer()),
   cancelOn: Type.Optional(Type.Literal("any")),
   by: Type.Optional(Type.Literal("model")),
+  error: Type.Optional(Type.String({ description: "why it fires no more; cancel it and create it again" })),
   waiting: Type.Optional(Type.Literal(true, { description: "due, and held until the session returns to the branch it was set on" })),
 });
 const ScheduleOutputSchema = Type.Object({
@@ -110,7 +111,7 @@ const flattenStatus = (text: string) =>
 const cadence = (item: Schedule) => item.cron ? `cron ${item.cron} (${item.tz})` : item.every ? `every ${Number((item.every / MIN_INTERVAL_MS).toFixed(2))}m` : "once";
 const printable = (text: string) => text.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, "");
 const describe = (item: Schedule, waiting: boolean) =>
-  `${item.id} · ${cadence(item)} · next ${when(item.nextAt)} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}`
+  `${item.id} · ${cadence(item)} · ${item.error ? `stopped: ${printable(item.error)}` : `next ${when(item.nextAt)}`} · fired ${item.fires}${item.maxIterations ? `/${item.maxIterations}`
     : ""}${item.cancelOn ? " · cancelled by any message" : ""}${waiting ? " · due, waiting on another branch" : item.due ? " · due" : ""}\n  ${printable(item.prompt)}`;
 const COMMAND_USAGE =
   ("Usage: /schedule in <dur> [--cancel-on any] <prompt> · /schedule every <dur> [--max <n>] <prompt> · /schedule" +
@@ -274,6 +275,7 @@ export default function (pi: ExtensionAPI) {
 
   // Due schedules the user has already been told are waiting, so each is announced once.
   const announced = new Set<string>();
+  const stopped = new Set<string>();
   function status(schedules: readonly Schedule[]) {
     if (!ctxRef) return;
     const { sessionManager, ui } = ctxRef;
@@ -285,7 +287,12 @@ export default function (pi: ExtensionAPI) {
       const name = flattenStatus(item.prompt).slice(0, 80);
       ui.notify(`Schedule ${item.id} (${name}) is due and waiting: it was set on another branch. Return there with /tree to receive it, or drop it with /schedule cancel ${item.id}.`, "info");
     }
-    const next = schedules.reduce<number | undefined>((min, item) => waiting.has(item) || (min !== undefined && min <= item.nextAt) ? min : item.nextAt, undefined);
+    for (const item of schedules) {
+      if (!item.error || stopped.has(item.id)) continue;
+      stopped.add(item.id);
+      ui.notify(`Schedule ${item.id} (${flattenStatus(item.prompt).slice(0, 80)}) fires no more: ${flattenStatus(item.error)}. Drop it with /schedule cancel ${item.id} and create it again.`, "error");
+    }
+    const next = schedules.reduce<number | undefined>((min, item) => item.error || waiting.has(item) || (min !== undefined && min <= item.nextAt) ? min : item.nextAt, undefined);
     // A failure shown in the status bar stays until the next settled agent.
     if (paused) return;
     ui.setStatus(STATUS, schedules.length ? `schedule ${schedules.length} · next ${next ? when(next) : "-"}${waiting.size ? ` · ${waiting.size} waiting on another branch` : ""}` : undefined);
