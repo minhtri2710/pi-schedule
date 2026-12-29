@@ -124,21 +124,23 @@ const COMMAND_USAGE =
  * newlines: it is the text that gets sent. Undefined when the arguments do not have the usage's shape.
  */
 function parseCommand(args: string): { verb: "list" } | { verb: "cancel"; id: string } | { verb: "in" | "every" | "cron"; request: ScheduleRequest; prompt: string; timing: string } | undefined {
-  let rest = args.trim();
+  const text = args.trim(), token = /(\S+)(?:\s+|$)/y, option = /--(tz|max|cancel-on)(?:\s+|$)/y;
+  let offset = 0;
   const word = () => {
-    const match = /^(\S+)(?:\s+|$)/.exec(rest);
-    if (match) rest = rest.slice(match[0].length);
+    token.lastIndex = offset;
+    const match = token.exec(text);
+    if (match) offset = token.lastIndex;
     return match?.[1];
   };
   const verb = word() ?? "list";
-  if (verb === "list") return rest ? undefined : { verb };
-  if (verb === "cancel") { const id = word(); return id && !rest ? { verb, id } : undefined; }
+  if (verb === "list") return offset === text.length ? { verb } : undefined;
+  if (verb === "cancel") { const id = word(); return id && offset === text.length ? { verb, id } : undefined; }
   if (verb !== "in" && verb !== "every" && verb !== "cron") return undefined;
   const request: ScheduleRequest = {};
   let timing: string;
   if (verb === "cron") {
     const fields: string[] = [];
-    if (/^CRON_TZ=/.test(rest)) fields.push(word()!);
+    if (text.startsWith("CRON_TZ=", offset)) fields.push(word()!);
     for (let i = 0; i < 5; i++) { const field = word(); if (!field) return undefined; fields.push(field); }
     timing = request.cron = fields.join(" ");
   } else {
@@ -147,16 +149,17 @@ function parseCommand(args: string): { verb: "list" } | { verb: "cancel"; id: st
     timing = request[verb] = amount;
   }
   for (;;) {
-    const flag = /^--(tz|max|cancel-on)(?:\s+|$)/.exec(rest)?.[1];
+    option.lastIndex = offset;
+    const flag = option.exec(text)?.[1];
     if (!flag) break;
-    word();
+    offset = option.lastIndex;
     const value = word();
     if (!value) return undefined;
     if (flag === "tz") request.tz = value;
     else if (flag === "max") { if (!/^\d+$/.test(value)) return undefined; request.maxIterations = Number(value); }
     else { if (value !== "any") return undefined; request.cancelOn = value; }
   }
-  return rest ? { verb, request, prompt: rest, timing } : undefined;
+  return offset < text.length ? { verb, request, prompt: text.slice(offset), timing } : undefined;
 }
 
 /**
